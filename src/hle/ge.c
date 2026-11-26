@@ -1522,6 +1522,7 @@ static void run_list(ge_queue *q) {
             g_ds.clut_shift = (int)((arg >> 2) & 0x1F);
             g_ds.clut_mask = (int)((arg >> 8) & 0xFF);
             g_ds.clut_start = (int)((arg >> 16) & 0x1F);
+            g_ds.clut_cmode = (uint32_t)GE_CMODE << 24 | arg;
             break;
 
         case GE_SCISSOR1:

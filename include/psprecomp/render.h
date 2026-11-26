@@ -83,6 +83,7 @@ typedef struct {
     uint32_t clut_version;   /* changes whenever a CLOAD changed `clut`'s bytes */
     uint32_t clut_load_bytes;/* bytes the last CLOAD loaded (PPSSPP's clutTotalBytes_) */
     uint32_t clut_max_bytes; /* the most any CLOAD loaded (clutMaxBytes_): texture packs' CLUT hash */
+    uint32_t clut_cmode;     /* the whole CMODE word as PPSSPP keeps it (0xC5 << 24 | arg): XORed into its key */
 
     int      blend;          /* ABE */
     int      blend_src, blend_dst, blend_op;   /* ALPHA */
@@ -174,6 +175,13 @@ int  psp_render_gl_interpolation(void);
  * PSP's aspect (for a game told to draw wider: a widescreen hack). Any time,
  * from any thread. */
 void psp_render_gl_set_stretch(int on);
+/* While stretched: 2D drawn at the window's sides instead of a 16:9-ish middle
+ * (an ultrawide HUD in the corners). 2D draws that touch are one element; an
+ * element reaching left of `left` (PSP pixels) and not right of `right` is
+ * narrowed about x 0, the other way about x 480, one wholly above `top` that
+ * starts in the left half about x 0, the rest about the middle as before.
+ * Any thread, any time (the host switches it per frame). */
+void psp_render_gl_set_hud_corners(int on, float left, float right, float top);
 
 /* Texture replacement (a host's texture pack, as PPSSPP's): asked on the GE's
  * thread each time a texture is decoded from memory, with its address, buffer
@@ -186,10 +194,11 @@ void psp_render_gl_set_stretch(int on);
  * it off. `dim` is TSIZE0's log2 sizes (h << 8 | w), and a paletted texture
  * comes with the CLUT bytes PPSSPP hashes for its key (`clut`, `clut_bytes`:
  * the last load plus the start offset, at most the largest load; NULL, 0 for
- * the others). */
+ * the others) and the CMODE word (`cmode`, 0xC5 << 24 | its argument), which
+ * PPSSPP XORs into the CLUT hash ("cluthash = clutHash_ ^ gstate.clutformat"). */
 enum { PSP_REPLACE_NONE = 0, PSP_REPLACE_PENDING = 1, PSP_REPLACE_READY = 2 };
 typedef int (*psp_texture_replacer)(uint32_t addr, int bufw, int w, int h, int fmt, int swizzled,
-                                    uint32_t dim, const uint8_t *clut, uint32_t clut_bytes,
+                                    uint32_t dim, const uint8_t *clut, uint32_t clut_bytes, uint32_t cmode,
                                     int *out_w, int *out_h, uint32_t **data, uint32_t *gl_fmt, uint32_t *bytes);
 void psp_render_gl_set_replacer(psp_texture_replacer fn);
 
