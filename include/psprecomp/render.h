@@ -171,6 +171,19 @@ void psp_render_gl_overlay_scaled(const uint32_t *rgba, int w, int h, int dst_w,
 void psp_render_gl_set_interpolation(int on);
 int  psp_render_gl_interpolation(void);
 
+/* The GE side of in-between frames. While on, ge.c knows each 3D draw again
+ * in the next frame (by its vertex and index addresses, format, count and
+ * how many times the frame drew them), transforms the same vertices with the
+ * previous frame's matrices too, and hands the backend, during its draw()
+ * call, the draw as it is halfway between the two frames, clipped on its own:
+ * psp_render_between_v/n/prim (v NULL: the draw is the same in both, as 2D
+ * is). flip() is called once a frame, at present, with the GE idle. */
+void psp_ge_set_between(int on);
+void psp_ge_between_flip(void);
+void psp_ge_between_stats(uint64_t *matched, uint64_t *total);   /* vertices since the last call */
+extern const psp_vertex *psp_render_between_v;
+extern int psp_render_between_n, psp_render_between_prim;
+
 /* The picture stretched over the whole window instead of letterboxed at the
  * PSP's aspect (for a game told to draw wider: a widescreen hack). Any time,
  * from any thread. */
