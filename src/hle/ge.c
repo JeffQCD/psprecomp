@@ -33,6 +33,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 /* Display-list opcodes. Only the ones the walk needs to be correct about are
  * named; everything else is counted rather than guessed at, because a
@@ -54,7 +57,9 @@
 #define GE_VTYPE        0x12
 #define GE_OFFSET_ADDR  0x13
 #define GE_ORIGIN_ADDR  0x14
+#define GE_BCE          0x1D
 #define GE_TME          0x1E
+#define GE_FFACE        0x9B
 #define GE_ZTE          0x23
 #define GE_BOFS         0x2A
 #define GE_BONE         0x2B
@@ -318,6 +323,8 @@ static uint32_t g_material = 0xFFFFFFFFu;
  * top-left within it. */
 static struct {
     float world[12], view[12], proj[16], tgen[12];
+    float mv[12], mvp[16];              /* cached view*world (4x3) and proj*view*world (4x4) */
+    int   mvp_dirty;
     int   wi, vi, pi, ti;
     float bone[8 * 12];                 /* BONE, eight 4x3 matrices */
     int   bi;
@@ -366,6 +373,7 @@ static void xf_reset(void) {
     g_xf.view[0] = g_xf.view[4] = g_xf.view[8] = 1;
     g_xf.tgen[0] = g_xf.tgen[4] = g_xf.tgen[8] = 1;
     g_xf.proj[0] = g_xf.proj[5] = g_xf.proj[10] = g_xf.proj[15] = 1;
+    g_xf.mvp_dirty = 1;
     g_xf.uscale = g_xf.vscale = 1;
     g_xf.morph[0] = 1;
     for (int b = 0; b < 8; b++)
@@ -374,17 +382,43 @@ static void xf_reset(void) {
 }
 
 /* p times a 4x3 matrix: a point with w = 1, or a direction with w = 0. */
-static void mul43(const float *M, const float p[3], float w, float out[3]) {
-    for (int r = 0; r < 3; r++)
-        out[r] = M[r] * p[0] + M[3 + r] * p[1] + M[6 + r] * p[2] + M[9 + r] * w;
+static inline void mul43(const float *M, const float p[3], float w, float out[3]) {
+    const float x = p[0], y = p[1], z = p[2];
+    out[0] = M[0] * x + M[3] * y + M[6] * z + M[9]  * w;
+    out[1] = M[1] * x + M[4] * y + M[7] * z + M[10] * w;
+    out[2] = M[2] * x + M[5] * y + M[8] * z + M[11] * w;
 }
 
-/* World space to clip space; `view` gets the view-space position (for fog). */
-static void world_to_clip(const float w[3], float view[3], float c[4]) {
-    const float *P = g_xf.proj;
-    mul43(g_xf.view, w, 1.0f, view);
+/* Precompute MV = V * W (4x3) and MVP = P * MV (4x4, column-major) once per draw
+ * instead of 3 separate matrix multiplies per vertex. */
+static void compute_mv_mvp(const float W[12], const float V[12], const float P[16],
+                           float mv[12], float mvp[16]) {
+    for (int c = 0; c < 4; c++) {
+        const float wx = W[c * 3 + 0], wy = W[c * 3 + 1], wz = W[c * 3 + 2];
+        const float ww = (c == 3) ? 1.0f : 0.0f;
+        const float vx = V[0] * wx + V[3] * wy + V[6] * wz + V[9]  * ww;
+        const float vy = V[1] * wx + V[4] * wy + V[7] * wz + V[10] * ww;
+        const float vz = V[2] * wx + V[5] * wy + V[8] * wz + V[11] * ww;
+        mv[c * 3 + 0] = vx;
+        mv[c * 3 + 1] = vy;
+        mv[c * 3 + 2] = vz;
+        for (int r = 0; r < 4; r++)
+            mvp[c * 4 + r] = P[r] * vx + P[4 + r] * vy + P[8 + r] * vz + P[12 + r] * ww;
+    }
+}
+
+static inline void mul_mvp(const float mvp[16], const float p[3], float out[4]) {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    float32x4_t res = vld1q_f32(mvp + 12);
+    res = vfmaq_n_f32(res, vld1q_f32(mvp + 0), p[0]);
+    res = vfmaq_n_f32(res, vld1q_f32(mvp + 4), p[1]);
+    res = vfmaq_n_f32(res, vld1q_f32(mvp + 8), p[2]);
+    vst1q_f32(out, res);
+#else
+    const float x = p[0], y = p[1], z = p[2];
     for (int r = 0; r < 4; r++)
-        c[r] = P[r] * view[0] + P[4 + r] * view[1] + P[8 + r] * view[2] + P[12 + r];
+        out[r] = mvp[r] * x + mvp[4 + r] * y + mvp[8 + r] * z + mvp[12 + r];
+#endif
 }
 
 /* Clip space to screen pixels, depth and 1/w. Only for points in front of the
@@ -405,20 +439,24 @@ static void clip_to_screen(const float c[4], psp_vertex *out) {
     out->w = iw;
 }
 
-static void normalize3(float v[3], float fallback_z) {
-    const float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-    if (l > 0.0f) { v[0] /= l; v[1] /= l; v[2] /= l; }
-    else { v[0] = v[1] = 0.0f; v[2] = fallback_z; }
+static inline void normalize3(float v[3], float fallback_z) {
+    const float l2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if (l2 > 0.0f) {
+        const float il = 1.0f / sqrtf(l2);
+        v[0] *= il; v[1] *= il; v[2] *= il;
+    } else {
+        v[0] = v[1] = 0.0f; v[2] = fallback_z;
+    }
 }
 
-static float dot3(const float a[3], const float b[3]) {
+static inline float dot3(const float a[3], const float b[3]) {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
 static float light_pow(float x, float e) { return e <= 0.0f ? 1.0f : powf(x > 0.0f ? x : 0.0f, e); }
 
 /* One channel of a 0xBBGGRR / 0xAABBGGRR colour, 0-1. */
-static float ch(uint32_t c, int i) { return (float)((c >> (i * 8)) & 0xFF) / 255.0f; }
+static inline float ch(uint32_t c, int i) { return (float)((c >> (i * 8)) & 0xFF) * (1.0f / 255.0f); }
 
 /* The direction from a vertex to light l, normalised, and the light's
  * attenuation and spot factor. */
@@ -430,7 +468,7 @@ static float light_vector(int l, const float wpos[3], float L[3]) {
     }
     for (int i = 0; i < 3; i++) L[i] = g_lt.pos[l][i] - wpos[i];
     const float d2 = dot3(L, L), d = sqrtf(d2);
-    if (d > 0.0f) { L[0] /= d; L[1] /= d; L[2] /= d; }
+    if (d > 0.0f) { const float id = 1.0f / d; L[0] *= id; L[1] *= id; L[2] *= id; }
     else { L[0] = L[1] = 0.0f; L[2] = 1.0f; }
     const float den = g_lt.att[l][0] + g_lt.att[l][1] * d + g_lt.att[l][2] * d2;
     float scale = den > 0.0f ? 1.0f / den : 0.0f;
@@ -464,11 +502,13 @@ static void view_dir(float out[3]) {
  * same results. */
 static struct {
     float ambient[4], emissive[3], material[4], diffuse[4], specular[4];
+    float base_col[4];                  /* ambient * material + emissive (for upd == 0) */
     float lac[4][3], ldc[4][3], lsc[4][3];
+    float l_amb[4][3], l_dif[4][3], l_spc[4][3]; /* pre-multiplied with constant material */
     float dir[4][3];                    /* directional lights: L, normalised */
     float spot[4][3];                   /* spot lights: their direction, normalised */
     float V[3];
-    int n, idx[4];
+    int n, idx[4], has_local;
 } g_lc;
 
 static void light_prepare(void) {
@@ -478,16 +518,22 @@ static void light_prepare(void) {
         g_lc.diffuse[i] = ch(g_lt.diffuse, i);
         g_lc.specular[i] = ch(g_lt.specular, i);
         if (i < 3) g_lc.emissive[i] = ch(g_lt.emissive, i);
+        g_lc.base_col[i] = g_lc.ambient[i] * g_lc.material[i] + (i < 3 ? g_lc.emissive[i] : 0.0f);
     }
     view_dir(g_lc.V);
     g_lc.n = 0;
+    g_lc.has_local = 0;
     for (int l = 0; l < 4; l++) {
         if (!g_lt.on[l]) continue;
         g_lc.idx[g_lc.n++] = l;
+        if (g_lt.type[l] != 0) g_lc.has_local = 1;
         for (int i = 0; i < 3; i++) {
             g_lc.lac[l][i] = ch(g_lt.lac[l], i);
             g_lc.ldc[l][i] = ch(g_lt.ldc[l], i);
             g_lc.lsc[l][i] = ch(g_lt.lsc[l], i);
+            g_lc.l_amb[l][i] = g_lc.lac[l][i] * g_lc.material[i];
+            g_lc.l_dif[l][i] = g_lc.ldc[l][i] * g_lc.diffuse[i];
+            g_lc.l_spc[l][i] = g_lc.lsc[l][i] * g_lc.specular[i];
             g_lc.dir[l][i] = g_lt.pos[l][i];
             g_lc.spot[l][i] = g_lt.dir[l][i];
         }
@@ -501,7 +547,7 @@ static float light_vector_c(int l, const float wpos[3], float L[3]) {
     if (g_lt.type[l] == 0) { L[0] = g_lc.dir[l][0]; L[1] = g_lc.dir[l][1]; L[2] = g_lc.dir[l][2]; return 1.0f; }
     for (int i = 0; i < 3; i++) L[i] = g_lt.pos[l][i] - wpos[i];
     const float d2 = dot3(L, L), d = sqrtf(d2);
-    if (d > 0.0f) { L[0] /= d; L[1] /= d; L[2] /= d; }
+    if (d > 0.0f) { const float id = 1.0f / d; L[0] *= id; L[1] *= id; L[2] *= id; }
     else { L[0] = L[1] = 0.0f; L[2] = 1.0f; }
     const float den = g_lt.att[l][0] + g_lt.att[l][1] * d + g_lt.att[l][2] * d2;
     float scale = den > 0.0f ? 1.0f / den : 0.0f;
@@ -515,31 +561,57 @@ static float light_vector_c(int l, const float wpos[3], float L[3]) {
 
 static uint32_t light_vertex(const float wpos[3], const float wn[3], uint32_t vcol, int has_color) {
     const int upd = has_color ? g_lt.mat_update : 0;
-    float vc[4];
-    if (upd) for (int i = 0; i < 4; i++) vc[i] = ch(vcol, i);
-    const float *amb_c = (upd & 1) ? vc : g_lc.material;
-    const float *dif_c = (upd & 2) ? vc : g_lc.diffuse;
-    const float *spc_c = (upd & 4) ? vc : g_lc.specular;
     float s0[4], s1[3] = { 0, 0, 0 };
-    for (int i = 0; i < 4; i++)
-        s0[i] = g_lc.ambient[i] * amb_c[i] + (i < 3 ? g_lc.emissive[i] : 0.0f);
     const float *V = g_lc.V;
-    for (int k = 0; k < g_lc.n; k++) {
-        const int l = g_lc.idx[k];
-        float L[3];
-        const float scale = light_vector_c(l, wpos, L);
-        float ldot = dot3(L, wn);
-        if (g_lt.comp[l] == 2) ldot = light_pow(ldot, g_lt.spec_exp);
-        const float diffuse = ldot > 0.0f ? ldot : 0.0f;
-        if (g_lt.comp[l] == 1 && ldot >= 0.0f) {
-            float H[3] = { L[0] + V[0], L[1] + V[1], L[2] + V[2] };
-            normalize3(H, 1.0f);
-            const float sp = light_pow(dot3(H, wn), g_lt.spec_exp);
-            if (sp > 0.0f)
-                for (int i = 0; i < 3; i++) s1[i] += g_lc.lsc[l][i] * spc_c[i] * sp * scale;
+    if (!upd && !g_lc.has_local) {
+        /* Fast path: constant material + directional lights only (common 3D case). */
+        s0[0] = g_lc.base_col[0]; s0[1] = g_lc.base_col[1];
+        s0[2] = g_lc.base_col[2]; s0[3] = g_lc.base_col[3];
+        for (int k = 0; k < g_lc.n; k++) {
+            const int l = g_lc.idx[k];
+            const float *L = g_lc.dir[l];
+            float ldot = dot3(L, wn);
+            if (g_lt.comp[l] == 2) ldot = light_pow(ldot, g_lt.spec_exp);
+            const float diffuse = ldot > 0.0f ? ldot : 0.0f;
+            if (g_lt.comp[l] == 1 && ldot >= 0.0f) {
+                float H[3] = { L[0] + V[0], L[1] + V[1], L[2] + V[2] };
+                normalize3(H, 1.0f);
+                const float sp = light_pow(dot3(H, wn), g_lt.spec_exp);
+                if (sp > 0.0f) {
+                    s1[0] += g_lc.l_spc[l][0] * sp;
+                    s1[1] += g_lc.l_spc[l][1] * sp;
+                    s1[2] += g_lc.l_spc[l][2] * sp;
+                }
+            }
+            s0[0] += g_lc.l_amb[l][0] + g_lc.l_dif[l][0] * diffuse;
+            s0[1] += g_lc.l_amb[l][1] + g_lc.l_dif[l][1] * diffuse;
+            s0[2] += g_lc.l_amb[l][2] + g_lc.l_dif[l][2] * diffuse;
         }
-        for (int i = 0; i < 3; i++)
-            s0[i] += (g_lc.lac[l][i] * amb_c[i] + g_lc.ldc[l][i] * dif_c[i] * diffuse) * scale;
+    } else {
+        float vc[4];
+        if (upd) for (int i = 0; i < 4; i++) vc[i] = ch(vcol, i);
+        const float *amb_c = (upd & 1) ? vc : g_lc.material;
+        const float *dif_c = (upd & 2) ? vc : g_lc.diffuse;
+        const float *spc_c = (upd & 4) ? vc : g_lc.specular;
+        for (int i = 0; i < 4; i++)
+            s0[i] = g_lc.ambient[i] * amb_c[i] + (i < 3 ? g_lc.emissive[i] : 0.0f);
+        for (int k = 0; k < g_lc.n; k++) {
+            const int l = g_lc.idx[k];
+            float L[3];
+            const float scale = light_vector_c(l, wpos, L);
+            float ldot = dot3(L, wn);
+            if (g_lt.comp[l] == 2) ldot = light_pow(ldot, g_lt.spec_exp);
+            const float diffuse = ldot > 0.0f ? ldot : 0.0f;
+            if (g_lt.comp[l] == 1 && ldot >= 0.0f) {
+                float H[3] = { L[0] + V[0], L[1] + V[1], L[2] + V[2] };
+                normalize3(H, 1.0f);
+                const float sp = light_pow(dot3(H, wn), g_lt.spec_exp);
+                if (sp > 0.0f)
+                    for (int i = 0; i < 3; i++) s1[i] += g_lc.lsc[l][i] * spc_c[i] * sp * scale;
+            }
+            for (int i = 0; i < 3; i++)
+                s0[i] += (g_lc.lac[l][i] * amb_c[i] + g_lc.ldc[l][i] * dif_c[i] * diffuse) * scale;
+        }
     }
     uint32_t out = 0;
     for (int i = 0; i < 4; i++) {
@@ -768,6 +840,11 @@ static inline float hrf(const uint8_t *hp, uint32_t a, uint32_t o) {
     float v; memcpy(&v, hp + o, 4); return v;
 }
 
+/* Whether this draw uses normals or world-space positions; skipping them
+ * eliminates normal decoding, world matrix multiply and extra transforms. */
+static int g_need_nrm = 1;
+static int g_need_wpos = 1;
+
 /* Position, normal and texture coordinate of one morph record. */
 static void read_record(const uint8_t *hp, uint32_t addr, uint32_t vtype, const vlayout *L, int through,
                         float pos[3], float nrm[3], float uv[2]) {
@@ -776,22 +853,24 @@ static void read_record(const uint8_t *hp, uint32_t addr, uint32_t vtype, const 
         const uint32_t t = (uint32_t)L->tex_off;
         switch (VT_TEX(vtype)) {
         case 1: uv[0] = hr8(hp, addr, t);  uv[1] = hr8(hp, addr, t + 1);
-                if (!through) { uv[0] /= 128.0f; uv[1] /= 128.0f; }
+                if (!through) { uv[0] *= (1.0f / 128.0f); uv[1] *= (1.0f / 128.0f); }
                 break;
         case 2: uv[0] = hr16(hp, addr, t); uv[1] = hr16(hp, addr, t + 2);
-                if (!through) { uv[0] /= 32768.0f; uv[1] /= 32768.0f; }
+                if (!through) { uv[0] *= (1.0f / 32768.0f); uv[1] *= (1.0f / 32768.0f); }
                 break;
         default: uv[0] = hrf(hp, addr, t); uv[1] = hrf(hp, addr, t + 4); break;
         }
     }
 
-    nrm[0] = nrm[1] = 0; nrm[2] = 1;
-    if (L->norm_off >= 0) {
-        const uint32_t n = (uint32_t)L->norm_off;
-        switch (VT_NORMAL(vtype)) {
-        case 1:  for (int i = 0; i < 3; i++) nrm[i] = (float)(int8_t)hr8(hp, addr, n + (uint32_t)i) / 128.0f; break;
-        case 2:  for (int i = 0; i < 3; i++) nrm[i] = (float)(int16_t)hr16(hp, addr, n + (uint32_t)i * 2) / 32768.0f; break;
-        default: for (int i = 0; i < 3; i++) nrm[i] = hrf(hp, addr, n + (uint32_t)i * 4); break;
+    if (g_need_nrm) {
+        nrm[0] = nrm[1] = 0; nrm[2] = 1;
+        if (L->norm_off >= 0) {
+            const uint32_t n = (uint32_t)L->norm_off;
+            switch (VT_NORMAL(vtype)) {
+            case 1:  for (int i = 0; i < 3; i++) nrm[i] = (float)(int8_t)hr8(hp, addr, n + (uint32_t)i) * (1.0f / 128.0f); break;
+            case 2:  for (int i = 0; i < 3; i++) nrm[i] = (float)(int16_t)hr16(hp, addr, n + (uint32_t)i * 2) * (1.0f / 32768.0f); break;
+            default: for (int i = 0; i < 3; i++) nrm[i] = hrf(hp, addr, n + (uint32_t)i * 4); break;
+            }
         }
     }
 
@@ -799,12 +878,12 @@ static void read_record(const uint8_t *hp, uint32_t addr, uint32_t vtype, const 
     switch (VT_POS(vtype)) {
     case 1:   /* 8-bit */
         for (int i = 0; i < 3; i++) pos[i] = (float)(int8_t)hr8(hp, addr, a + (uint32_t)i);
-        if (!through) for (int i = 0; i < 3; i++) pos[i] /= 128.0f;
+        if (!through) for (int i = 0; i < 3; i++) pos[i] *= (1.0f / 128.0f);
         break;
     case 2:   /* 16-bit; through-mode depth is unsigned */
         for (int i = 0; i < 3; i++) pos[i] = (float)(int16_t)hr16(hp, addr, a + (uint32_t)i * 2);
         if (through) pos[2] = (float)hr16(hp, addr, a + 4);
-        else for (int i = 0; i < 3; i++) pos[i] /= 32768.0f;
+        else for (int i = 0; i < 3; i++) pos[i] *= (1.0f / 32768.0f);
         break;
     default:  /* float */
         for (int i = 0; i < 3; i++) pos[i] = hrf(hp, addr, a + (uint32_t)i * 4);
@@ -814,30 +893,27 @@ static void read_record(const uint8_t *hp, uint32_t addr, uint32_t vtype, const 
 
 /* Skinning: position and normal become the weighted sums of the bone matrices
  * applied to them. Bones are 4x3, column by column like the world matrix. */
-/* Whether this draw uses normals at all (lighting, or texture coordinates made
- * from them); without, skinning and the world transform skip them. */
-static int g_need_nrm = 1;
-
 static void skin(const uint8_t *hp, uint32_t addr, uint32_t vtype, const vlayout *L, float pos[3], float nrm[3]) {
     float op[3] = { 0, 0, 0 }, on[3] = { 0, 0, 0 };
     for (int b = 0; b < L->w_n; b++) {
         const uint32_t wo = (uint32_t)(L->w_off + b * L->w_sz);
         float w;
         switch (VT_WEIGHT(vtype)) {
-        case 1:  w = (float)hr8(hp, addr, wo) / 128.0f; break;
-        case 2:  w = (float)hr16(hp, addr, wo) / 32768.0f; break;
+        case 1:  w = (float)hr8(hp, addr, wo) * (1.0f / 128.0f); break;
+        case 2:  w = (float)hr16(hp, addr, wo) * (1.0f / 32768.0f); break;
         default: w = hrf(hp, addr, wo); break;
         }
         if (w == 0.0f) continue;
         float tp[3], tn[3];
         mul43(g_xf.bone + b * 12, pos, 1.0f, tp);
-        for (int r = 0; r < 3; r++) op[r] += w * tp[r];
+        op[0] += w * tp[0]; op[1] += w * tp[1]; op[2] += w * tp[2];
         if (g_need_nrm) {
             mul43(g_xf.bone + b * 12, nrm, 0.0f, tn);
-            for (int r = 0; r < 3; r++) on[r] += w * tn[r];
+            on[0] += w * tn[0]; on[1] += w * tn[1]; on[2] += w * tn[2];
         }
     }
-    for (int r = 0; r < 3; r++) { pos[r] = op[r]; nrm[r] = on[r]; }
+    pos[0] = op[0]; pos[1] = op[1]; pos[2] = op[2];
+    if (g_need_nrm) { nrm[0] = on[0]; nrm[1] = on[1]; nrm[2] = on[2]; }
 }
 
 /* A vertex as the clipper sees it: the backend's vertex, plus its clip-space
@@ -847,7 +923,7 @@ typedef struct {
     float c[4];
 } cvertex;
 
-static int in_front(const cvertex *p) { return p->c[2] + p->c[3] >= 0.0f && p->c[3] > 0.0f; }
+static inline int in_front(const cvertex *p) { return p->c[2] + p->c[3] >= 0.0f && p->c[3] > 0.0f; }
 
 /* A vertex's own position, normal and texture coordinate, morph targets blended. */
 static void local_vertex(const uint8_t *hp, uint32_t addr, uint32_t vtype, const vlayout *L, int through,
@@ -857,12 +933,16 @@ static void local_vertex(const uint8_t *hp, uint32_t addr, uint32_t vtype, const
         /* Morph targets blend position, normal and texture coordinate by the
          * MW weights; colour comes from the first record. */
         float p[3], n[3], t[2];
-        for (int i = 0; i < 3; i++) { pos[i] *= g_xf.morph[0]; nrm[i] *= g_xf.morph[0]; }
-        uv[0] *= g_xf.morph[0]; uv[1] *= g_xf.morph[0];
+        const float mw0 = g_xf.morph[0];
+        for (int i = 0; i < 3; i++) pos[i] *= mw0;
+        if (g_need_nrm) for (int i = 0; i < 3; i++) nrm[i] *= mw0;
+        uv[0] *= mw0; uv[1] *= mw0;
         for (int m = 1; m < L->morphs; m++) {
+            const float mwm = g_xf.morph[m];
             read_record(hp ? hp + m * L->one : NULL, addr + (uint32_t)(m * L->one), vtype, L, through, p, n, t);
-            for (int i = 0; i < 3; i++) { pos[i] += p[i] * g_xf.morph[m]; nrm[i] += n[i] * g_xf.morph[m]; }
-            uv[0] += t[0] * g_xf.morph[m]; uv[1] += t[1] * g_xf.morph[m];
+            for (int i = 0; i < 3; i++) pos[i] += p[i] * mwm;
+            if (g_need_nrm) for (int i = 0; i < 3; i++) nrm[i] += n[i] * mwm;
+            uv[0] += t[0] * mwm; uv[1] += t[1] * mwm;
         }
     }
 }
@@ -898,15 +978,15 @@ static void read_vertex(uint32_t addr, uint32_t vtype, const vlayout *L, cvertex
     }
 
     if (L->w_n) skin(hp, addr, vtype, L, pos, nrm);
-    if (g_lt.reverse_normal) { nrm[0] = -nrm[0]; nrm[1] = -nrm[1]; nrm[2] = -nrm[2]; }
+    if (g_need_nrm && g_lt.reverse_normal) { nrm[0] = -nrm[0]; nrm[1] = -nrm[1]; nrm[2] = -nrm[2]; }
 
-    float wpos[3], vpos[3], wn[3] = { 0, 0, 1 };
-    mul43(g_xf.world, pos, 1.0f, wpos);
+    float wpos[3] = { 0, 0, 0 }, wn[3] = { 0, 0, 1 };
+    if (g_need_wpos) mul43(g_xf.world, pos, 1.0f, wpos);
     if (g_need_nrm) {
         mul43(g_xf.world, nrm, 0.0f, wn);
         normalize3(wn, 1.0f);
     }
-    world_to_clip(wpos, vpos, out->c);
+    mul_mvp(g_xf.mvp, pos, out->c);
 
     if (g_lt.enable) out->v.rgba = light_vertex(wpos, wn, col, L->col_off >= 0);
 
@@ -941,7 +1021,8 @@ static void read_vertex(uint32_t addr, uint32_t vtype, const vlayout *L, cvertex
     out->v.v = t * (float)g_ds.tex_h;
 
     if (g_ds.fog) {
-        float f = (vpos[2] + g_xf.fog1) * g_xf.fog2;
+        const float vz = g_xf.mv[2] * pos[0] + g_xf.mv[5] * pos[1] + g_xf.mv[8] * pos[2] + g_xf.mv[11];
+        float f = (vz + g_xf.fog1) * g_xf.fog2;
         out->v.fog = f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
     }
     if (in_front(out)) clip_to_screen(out->c, &out->v);
@@ -1275,14 +1356,38 @@ static const xsnap *between_key(uint32_t type, uint32_t count, const float ancho
     return best;
 }
 
-/* Vertex `addr`'s clip-space position under the matrices in g_xf. */
-static void vertex_clip(uint32_t addr, uint32_t vtype, const vlayout *L, float c[4]) {
+/* Vertex `addr`'s clip-space position under a precomputed MVP (pos-only: skips UVs & normals). */
+static inline void read_pos_only(const uint8_t *hp, uint32_t addr, uint32_t vtype, const vlayout *L, float pos[3]) {
+    const uint32_t a = (uint32_t)L->pos_off;
+    switch (VT_POS(vtype)) {
+    case 1:
+        for (int i = 0; i < 3; i++) pos[i] = (float)(int8_t)hr8(hp, addr, a + (uint32_t)i) * (1.0f / 128.0f);
+        break;
+    case 2:
+        for (int i = 0; i < 3; i++) pos[i] = (float)(int16_t)hr16(hp, addr, a + (uint32_t)i * 2) * (1.0f / 32768.0f);
+        break;
+    default:
+        for (int i = 0; i < 3; i++) pos[i] = hrf(hp, addr, a + (uint32_t)i * 4);
+        break;
+    }
+}
+
+static void vertex_clip_mvp(uint32_t addr, uint32_t vtype, const vlayout *L, const float mvp[16], float c[4]) {
     const uint8_t *hp = vptr(addr, (uint32_t)L->stride);
-    float pos[3], nrm[3], uv[2], wpos[3], vpos[3];
-    local_vertex(hp, addr, vtype, L, 0, pos, nrm, uv);
+    float pos[3], nrm[3];
+    read_pos_only(hp, addr, vtype, L, pos);
+    if (L->morphs > 1) {
+        float p[3];
+        const float mw0 = g_xf.morph[0];
+        pos[0] *= mw0; pos[1] *= mw0; pos[2] *= mw0;
+        for (int m = 1; m < L->morphs; m++) {
+            const float mwm = g_xf.morph[m];
+            read_pos_only(hp ? hp + m * L->one : NULL, addr + (uint32_t)(m * L->one), vtype, L, p);
+            pos[0] += p[0] * mwm; pos[1] += p[1] * mwm; pos[2] += p[2] * mwm;
+        }
+    }
     if (L->w_n) skin(hp, addr, vtype, L, pos, nrm);
-    mul43(g_xf.world, pos, 1.0f, wpos);
-    world_to_clip(wpos, vpos, c);
+    mul_mvp(mvp, pos, c);
 }
 
 /* The draw halfway to the last frame's, into psp_render_between_v/n/prim
@@ -1307,26 +1412,38 @@ static float smooth_maxmove(void) {
 
 static void make_between(uint32_t type, uint32_t count, uint32_t vtype, const vlayout *L, int stride, const cvertex *v) {
     g_btotal += count;
+    const int saved_need_nrm = g_need_nrm;
+    g_need_nrm = 0;
     float anchor[3];
     {   /* the first vertex, skinned, in world space (xsnap.anchor) */
         const uint32_t a0 = g_ge.vaddr + vertex_index(vtype, 0) * (uint32_t)stride;
         const uint8_t *hp = vptr(a0, (uint32_t)L->stride);
-        float pos[3], nrm[3], uv[2];
-        local_vertex(hp, a0, vtype, L, 0, pos, nrm, uv);
+        float pos[3], nrm[3];
+        read_pos_only(hp, a0, vtype, L, pos);
+        if (L->morphs > 1) {
+            float p[3];
+            const float mw0 = g_xf.morph[0];
+            pos[0] *= mw0; pos[1] *= mw0; pos[2] *= mw0;
+            for (int m = 1; m < L->morphs; m++) {
+                const float mwm = g_xf.morph[m];
+                read_pos_only(hp ? hp + m * L->one : NULL, a0 + (uint32_t)(m * L->one), vtype, L, p);
+                pos[0] += p[0] * mwm; pos[1] += p[1] * mwm; pos[2] += p[2] * mwm;
+            }
+        }
         if (L->w_n) skin(hp, a0, vtype, L, pos, nrm);
         mul43(g_xf.world, pos, 1.0f, anchor);
     }
     const xsnap *o = between_key(type, count, anchor);
-    if (!o) return;
-    if (!g_btri && !(g_btri = (psp_vertex *)malloc(sizeof *g_btri * 65536 * 6))) return;
+    if (!o) { g_need_nrm = saved_need_nrm; return; }
+    if (!g_btri && !(g_btri = (psp_vertex *)malloc(sizeof *g_btri * 65536 * 6))) { g_need_nrm = saved_need_nrm; return; }
 
-    /* The last frame's positions: its matrices for a moment. */
-    xsnap keep;
-    memcpy(keep.world, g_xf.world, sizeof keep.world); memcpy(g_xf.world, o->world, sizeof keep.world);
-    memcpy(keep.view, g_xf.view, sizeof keep.view);    memcpy(g_xf.view, o->view, sizeof keep.view);
-    memcpy(keep.proj, g_xf.proj, sizeof keep.proj);    memcpy(g_xf.proj, o->proj, sizeof keep.proj);
-    memcpy(keep.bone, g_xf.bone, sizeof keep.bone);    memcpy(g_xf.bone, o->bone, sizeof keep.bone);
-    memcpy(keep.morph, g_xf.morph, sizeof keep.morph); memcpy(g_xf.morph, o->morph, sizeof keep.morph);
+    /* Precompute previous frame's MVP once per draw instead of 3 matrix multiplies per vertex. */
+    float prev_mv[12], prev_mvp[16];
+    compute_mv_mvp(o->world, o->view, o->proj, prev_mv, prev_mvp);
+    float keep_bone[8 * 12], keep_morph[8];
+    if (L->w_n) { memcpy(keep_bone, g_xf.bone, sizeof keep_bone); memcpy(g_xf.bone, o->bone, sizeof keep_bone); }
+    if (L->morphs > 1) { memcpy(keep_morph, g_xf.morph, sizeof keep_morph); memcpy(g_xf.morph, o->morph, sizeof keep_morph); }
+
     static float    pc[65536][4];
     static uint32_t pk[65536], pstamp[65536], pgen;   /* indexed draws repeat vertices: each once */
     if (++pgen == 0) { memset(pstamp, 0, sizeof pstamp); pgen = 1; }
@@ -1335,7 +1452,7 @@ static void make_between(uint32_t type, uint32_t count, uint32_t vtype, const vl
     for (uint32_t n = 0; n < count; n++) {
         const uint32_t k = vertex_index(vtype, n), slot = k & 0xFFFF;
         if (pstamp[slot] != pgen || pk[slot] != k) {
-            vertex_clip(g_ge.vaddr + k * (uint32_t)stride, vtype, L, pc[slot]);
+            vertex_clip_mvp(g_ge.vaddr + k * (uint32_t)stride, vtype, L, prev_mvp, pc[slot]);
             pstamp[slot] = pgen; pk[slot] = k;
         }
         /* Compared on screen where both are in front of the eye and this one
@@ -1349,11 +1466,9 @@ static void make_between(uint32_t type, uint32_t count, uint32_t vtype, const vl
         g_bv[n] = v[n];
         for (int i = 0; i < 4; i++) g_bv[n].c[i] = 0.5f * (pc[slot][i] + v[n].c[i]);
     }
-    memcpy(g_xf.world, keep.world, sizeof keep.world);
-    memcpy(g_xf.view, keep.view, sizeof keep.view);
-    memcpy(g_xf.proj, keep.proj, sizeof keep.proj);
-    memcpy(g_xf.bone, keep.bone, sizeof keep.bone);
-    memcpy(g_xf.morph, keep.morph, sizeof keep.morph);
+    if (L->w_n) memcpy(g_xf.bone, keep_bone, sizeof keep_bone);
+    if (L->morphs > 1) memcpy(g_xf.morph, keep_morph, sizeof keep_morph);
+    g_need_nrm = saved_need_nrm;
     if (jump) return;   /* psp_render_between_v stays NULL: drawn as this frame has it */
 
     for (uint32_t n = 0; n < count; n++) {
@@ -1369,8 +1484,11 @@ static void make_between(uint32_t type, uint32_t count, uint32_t vtype, const vl
     } else if (type >= 3 && type <= 5) {
         const uint64_t clipped = g_xf.clipped, wholly = g_xf.behind;   /* the report counts the frame's own */
         uint32_t m = 0;
-        for (uint32_t i = 0; i + 2 < count; i += (type == 3 ? 3 : 1))
-            m += clip_triangle(type == 5 ? &g_bv[0] : &g_bv[i], &g_bv[i + 1], &g_bv[i + 2], g_btri + m);
+        for (uint32_t i = 0; i + 2 < count; i += (type == 3 ? 3 : 1)) {
+            const cvertex *a = (type == 5) ? &g_bv[0] : (type == 4 && (i & 1)) ? &g_bv[i + 1] : &g_bv[i];
+            const cvertex *b = (type == 4 && (i & 1)) ? &g_bv[i] : &g_bv[i + 1];
+            m += clip_triangle(a, b, &g_bv[i + 2], g_btri + m);
+        }
         g_xf.clipped = clipped; g_xf.behind = wholly;
         psp_render_between_prim = PSP_PRIM_TRIANGLES;
         psp_render_between_v = g_btri;
@@ -1417,8 +1535,15 @@ static void draw_prim(uint32_t type, uint32_t count) {
     g_vhi = g_ge.vaddr + hi * (uint32_t)stride;
     g_vhost = g_vhi > g_vlo ? (const uint8_t *)psp_mem_ptr(g_vlo, g_vhi - g_vlo) : NULL;
 
-    if (g_lt.enable && !VT_THROUGH(vtype)) light_prepare();
+    if (!VT_THROUGH(vtype)) {
+        if (g_xf.mvp_dirty) {
+            compute_mv_mvp(g_xf.world, g_xf.view, g_xf.proj, g_xf.mv, g_xf.mvp);
+            g_xf.mvp_dirty = 0;
+        }
+        if (g_lt.enable) light_prepare();
+    }
     g_need_nrm = g_lt.enable || g_xf.uv_mode == 2 || (g_xf.uv_mode == 1 && g_xf.uv_proj >= 2);
+    g_need_wpos = (g_xf.uv_mode == 2) || (g_lt.enable && g_lc.has_local);
     int behind = 0;
     if (isize && hi - lo <= 65536) {
         /* Indexed: each vertex the indices name is transformed once, however
@@ -1457,8 +1582,9 @@ static void draw_prim(uint32_t type, uint32_t count) {
          * keeps the provoking (last) vertex where flat shading expects it. */
         uint32_t m = 0;
         for (uint32_t i = 0; i + 2 < count; i += (type == 3 ? 3 : 1)) {
-            const cvertex *a = type == 5 ? &v[0] : &v[i];
-            const cvertex *b = &v[i + 1], *c = &v[i + 2];
+            const cvertex *a = (type == 5) ? &v[0] : (type == 4 && (i & 1)) ? &v[i + 1] : &v[i];
+            const cvertex *b = (type == 4 && (i & 1)) ? &v[i] : &v[i + 1];
+            const cvertex *c = &v[i + 2];
             m += clip_triangle(a, b, c, tri + m);
         }
         if (m) be->draw(PSP_PRIM_TRIANGLES, tri, (int)m, &g_ds);
@@ -1670,11 +1796,11 @@ static void run_list(ge_queue *q) {
             break;
 
         case GE_WMS:   g_xf.wi = (int)(arg & 0xF); break;
-        case GE_WORLD: if (g_xf.wi < 12) g_xf.world[g_xf.wi++] = f24(arg); break;
+        case GE_WORLD: if (g_xf.wi < 12) { g_xf.world[g_xf.wi++] = f24(arg); g_xf.mvp_dirty = 1; } break;
         case GE_VMS:   g_xf.vi = (int)(arg & 0xF); break;
-        case GE_VIEW:  if (g_xf.vi < 12) g_xf.view[g_xf.vi++] = f24(arg); break;
+        case GE_VIEW:  if (g_xf.vi < 12) { g_xf.view[g_xf.vi++] = f24(arg); g_xf.mvp_dirty = 1; } break;
         case GE_PMS:   g_xf.pi = (int)(arg & 0xF); break;
-        case GE_PROJ:  if (g_xf.pi < 16) g_xf.proj[g_xf.pi++] = f24(arg); break;
+        case GE_PROJ:  if (g_xf.pi < 16) { g_xf.proj[g_xf.pi++] = f24(arg); g_xf.mvp_dirty = 1; } break;
         case GE_XSCALE:  g_xf.xscale = f24(arg); break;
         case GE_YSCALE:  g_xf.yscale = f24(arg); break;
         case GE_XPOS:    g_xf.xpos = f24(arg); break;
@@ -1686,6 +1812,8 @@ static void run_list(ge_queue *q) {
         case GE_OFFSETX: g_xf.offx = (float)(arg & 0xFFFF) / 16.0f; break;   /* 12.4 */
         case GE_OFFSETY: g_xf.offy = (float)(arg & 0xFFFF) / 16.0f; break;
 
+        case GE_BCE:   g_ds.cull = arg & 1; break;
+        case GE_FFACE: g_ds.cull_face = arg & 1; break;
         case GE_TME:   g_ds.tex_enable = arg & 1; break;
         case GE_LTE:   g_lt.enable = arg & 1; break;
         case GE_LTE0: case GE_LTE0 + 1: case GE_LTE0 + 2: case GE_LTE0 + 3:
@@ -1882,8 +2010,22 @@ static int head_runnable(void) {
     return !(q->stall && q->list == q->stall);
 }
 
+static uint64_t g_perf_ge_us;
+static int g_perf_ge_on = -1;
+static inline void run_list_timed(ge_queue *q) {
+    if (g_perf_ge_on < 0) { const char *e = getenv("MHFU_PERF"); g_perf_ge_on = e && *e >= '1' && *e <= '9'; }
+    if (!g_perf_ge_on) { run_list(q); return; }
+    const uint64_t t0 = host_deadline_us();
+    run_list(q);
+    __atomic_fetch_add(&g_perf_ge_us, host_deadline_us() - t0, __ATOMIC_RELAXED);
+}
+uint64_t psp_ge_perf_take_us(void) {
+    return __atomic_exchange_n(&g_perf_ge_us, 0, __ATOMIC_RELAXED);
+}
+
 static void *ge_worker(void *arg) {
     (void)arg;
+    host_pin_core(2);
     host_mutex_lock(&g_qlock);
     for (;;) {
         while (!head_runnable()) host_cond_wait(&g_qwake, &g_qlock);
@@ -1891,7 +2033,7 @@ static void *ge_worker(void *arg) {
         if (q->base_pending) { q->base = g_base; q->base_pending = 0; }   /* BASE as the list before left it */
         g_qbusy = 1;
         host_mutex_unlock(&g_qlock);
-        run_list(q);
+        run_list_timed(q);
         host_mutex_lock(&g_qlock);
         g_qbusy = 0;
         if (!q->done && !(q->stall && q->list == q->stall)) {
@@ -2002,7 +2144,7 @@ static void enqueue(int head) {
      * returning, which is indistinguishable from the game's point of view
      * because every way it can observe progress -- ListSync, DrawSync -- then
      * reports completion. */
-    run_list(q);
+    run_list_timed(q);
     psp_ret(q->id);
     psp_ge_deliver_pending();
 }
@@ -2032,7 +2174,7 @@ static void hle_ListUpdateStallAddr(void) {
         return;
     }
     q->stall = psp_arg(1) & ~3u;
-    if (!q->done) { flow(q->list, q->list, 'T'); run_list(q); }   /* the new stall released more commands */
+    if (!q->done) { flow(q->list, q->list, 'T'); run_list_timed(q); }   /* the new stall released more commands */
     psp_ret(SCE_KERNEL_ERROR_OK);
     psp_ge_deliver_pending();
 }

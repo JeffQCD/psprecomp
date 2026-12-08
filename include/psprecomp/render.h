@@ -103,6 +103,9 @@ typedef struct {
 
     int      fog;            /* FGE: mix with fog_color by the vertex fog factor */
     uint32_t fog_color;      /* FCOL */
+
+    int      cull;           /* BCE (0x1D): backface culling enable */
+    int      cull_face;      /* FFACE (0x9B): 0 = cull CCW (front CW), 1 = cull CW (front CCW) */
 } psp_draw_state;
 
 typedef struct {

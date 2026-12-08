@@ -316,6 +316,9 @@ void     psp_sysmem_release(uint32_t addr);
  * built-in mods). Returns addr, or 0 when it is taken or outside the heap. */
 uint32_t psp_sysmem_reserve(uint32_t addr, uint32_t size, const char *name);
 
+/* Accumulated GE list CPU time in microseconds (reset on read), for MHFU_PERF=1. */
+uint64_t psp_ge_perf_take_us(void);
+
 #ifdef __cplusplus
 }
 #endif

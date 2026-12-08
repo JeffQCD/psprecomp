@@ -28,6 +28,9 @@ if(MSVC)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 else()
     add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+        add_compile_options(-mcpu=cortex-a72 -mtune=cortex-a72 -fno-math-errno)
+    endif()
 endif()
 
 # --- the runtime library ------------------------------------------------------

@@ -148,10 +148,26 @@ static int host_thread_create(host_thread *thread, size_t stack,
 }
 static void host_thread_join(host_thread thread) { if (pthread_join(thread, NULL)) host_thread_error(); }
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 /* Logical CPUs online (at least 1). */
 static inline int host_cpu_count(void) {
     const long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (int)n : 1;
+}
+/* Pin current thread to a specific CPU core on >=4-core Linux (e.g., Pi 4:
+ * leave Core 0 for IRQs, Core 1 guest, Core 2 GE, Core 3 GL render). */
+static inline void host_pin_core(int core) {
+#if defined(__linux__) && defined(SYS_sched_setaffinity)
+    const char *e = getenv("MHFU_NO_AFFINITY");
+    if (e && *e == '1') return;
+    if (core < 0 || core >= host_cpu_count() || host_cpu_count() < 4) return;
+    unsigned long mask = 1ul << (unsigned)core;
+    (void)syscall(SYS_sched_setaffinity, 0, sizeof(mask), &mask);
+#else
+    (void)core;
+#endif
 }
 #endif
 #endif

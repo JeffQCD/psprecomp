@@ -817,6 +817,7 @@ static void thread_entry_regs(const psp_thread *t) {
 #if PSPRECOMP_REAL_THREADS
 static void *guest_thread_main(void *arg) {
     psp_thread *t = (psp_thread *)arg;
+    host_pin_core(1);
 
     baton_acquire();                        /* wait for our turn on the CPU */
     g_tls_me = t;
