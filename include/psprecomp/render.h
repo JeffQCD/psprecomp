@@ -184,6 +184,7 @@ int  psp_render_gl_interpolation(void);
 void psp_ge_set_between(int on);
 void psp_ge_between_flip(void);
 void psp_ge_between_stats(uint64_t *matched, uint64_t *total);   /* vertices since the last call */
+uint64_t psp_ge_between_camera_stats(void);   /* of those matched, moved with the camera alone */
 extern const psp_vertex *psp_render_between_v;
 extern int psp_render_between_n, psp_render_between_prim;
 

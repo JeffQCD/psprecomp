@@ -1236,7 +1236,9 @@ int psp_render_between_n, psp_render_between_prim;
  * still; matched by where they were, one was as near to a neighbour's as to
  * its own, was left unsmoothed under smoothed ground, and flickered half a
  * frame out of step. */
-typedef struct { float world[12], view[12], proj[16], bone[8 * 12], morph[8], anchor[3], vel[3]; } xsnap;
+/* mv, avs (camera-motion pairing, SBC builds): the draw's model-view matrix and
+ * its anchor in view space (see smooth_camera). */
+typedef struct { float world[12], view[12], proj[16], bone[8 * 12], morph[8], anchor[3], vel[3], mv[12], avs[3]; } xsnap;
 
 /* How far (world units) a draw's anchor may be from where its counterpart in
  * the last frame was heading and still be taken for the same thing. Running,
@@ -1262,7 +1264,111 @@ static bkey    *g_btab[2];
 static xsnap   *g_bsnap[2];
 static uint32_t g_bnsnap[2];
 static int      g_bcur;                        /* this frame's table; the other is the last frame's */
-static uint64_t g_bmatched, g_btotal;
+static uint64_t g_bmatched, g_btotal, g_bcamera;
+
+/* Camera motion in in-between frames (SBC builds; MHFU_SMOOTH_CAMERA=0/1
+ * overrides). MHFU leaves the view matrix at identity and puts the camera in
+ * each draw's world matrix, so the anchors above are in view space: turning
+ * the camera, far walls (20-40 thousand units off) moved more than
+ * smooth_maxdist a frame and were shown where they are now, while the near
+ * triangles of the same mesh were shown halfway -- cracks opened between them
+ * in every in-between frame. The camera's motion between the two frames is
+ * learnt from the paired draws, F = MV(now) * MV(last frame)^-1, which is the
+ * same for all of the scene that stands still (the vote with most vertices
+ * wins); with it,
+ *  - a counterpart turned down by its anchor is taken after all when, the
+ *    camera's motion taken out, it moved no more than smooth_maxdist (plus a
+ *    little per unit of depth for F's own error);
+ *  - a draw with no counterpart is moved with the camera alone: its last-frame
+ *    model-view is F^-1 * MV(now). */
+static int smooth_camera(void) {
+    static int on = -1;
+    if (on < 0) {
+#if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+        on = 1;
+#else
+        on = 0;
+#endif
+        const char *e = getenv("MHFU_SMOOTH_CAMERA");
+        if (e && *e) on = *e != '0';
+    }
+    return on;
+}
+typedef struct { float proj[16], prev_proj[16], F[12]; uint64_t weight; } bcamf;
+#define BCAMF 16
+static bcamf    g_bcf[2][BCAMF];               /* each frame's votes for the camera's motion */
+static uint32_t g_bncf[2];
+
+/* 4x3 affine matrices as mul43 reads them: columns 0..2, translation 9..11. */
+static void aff_mul(const float A[12], const float B[12], float out[12]) {
+    for (int c = 0; c < 4; c++) mul43(A, B + c * 3, c == 3 ? 1.0f : 0.0f, out + c * 3);
+}
+static int aff_inv(const float M[12], float out[12]) {
+    const float a = M[0], b = M[3], c = M[6], d = M[1], e = M[4], f = M[7], g = M[2], h = M[5], i = M[8];
+    const float A = e * i - f * h, B = f * g - d * i, C = d * h - e * g;
+    const float det = a * A + b * B + c * C;
+    if (!(fabsf(det) > 1e-20f)) return 0;
+    const float r = 1.0f / det;
+    out[0] = A * r; out[3] = (c * h - b * i) * r; out[6] = (b * f - c * e) * r;
+    out[1] = B * r; out[4] = (a * i - c * g) * r; out[7] = (c * d - a * f) * r;
+    out[2] = C * r; out[5] = (b * g - a * h) * r; out[8] = (a * e - b * d) * r;
+    float t[3];
+    mul43(out, M + 9, 0.0f, t);
+    out[9] = -t[0]; out[10] = -t[1]; out[11] = -t[2];
+    return 1;
+}
+/* F turns the view by less than 30 degrees: no camera cut (see smooth_maxmove). */
+static int aff_turn_ok(const float F[12]) { return F[0] + F[4] + F[8] >= 2.732f; }
+static int g_bprov;   /* between_key took the counterpart before this frame's F was sure */
+static int aff_near(const float A[12], const float B[12]) {
+    for (int k = 0; k < 9; k++) if (fabsf(A[k] - B[k]) > 1e-4f) return 0;
+    for (int k = 9; k < 12; k++) if (fabsf(A[k] - B[k]) > 1e-2f + 1e-4f * fabsf(A[k])) return 0;
+    return 1;
+}
+
+/* A paired draw's vote: the motion from its last-frame model-view to this one. */
+static void bcamf_vote(const float mv[12], const float proj[16], const xsnap *o, uint32_t count) {
+    float inv[12], F[12];
+    if (!aff_inv(o->mv, inv)) return;
+    aff_mul(mv, inv, F);
+    bcamf *t = g_bcf[g_bcur];
+    uint32_t n = g_bncf[g_bcur];
+    for (uint32_t k = 0; k < n; k++)
+        if (!memcmp(t[k].proj, proj, sizeof t[k].proj) && aff_near(t[k].F, F)) { t[k].weight += count; return; }
+    if (n >= BCAMF) return;
+    memcpy(t[n].proj, proj, sizeof t[n].proj);
+    memcpy(t[n].prev_proj, o->proj, sizeof t[n].prev_proj);
+    memcpy(t[n].F, F, sizeof t[n].F);
+    t[n].weight = count;
+    g_bncf[g_bcur] = n + 1;
+}
+
+/* The camera's motion for a draw with this projection, and the projection it
+ * had in the last frame (*prev_proj): this frame's winning vote once it is
+ * sure (*now = 1), else the last frame's (*now = 0), else NULL. Tilting the
+ * camera, MHFU also zooms it: the projection changes from frame to frame, so
+ * the last frame's vote is taken for the nearest projection (within 5%); the
+ * motion itself, in view space, does not depend on it. */
+static const bcamf *bcamf_ref(const float proj[16], int *now, const float **prev_proj) {
+    const bcamf *t = g_bcf[g_bcur], *best = NULL;
+    for (uint32_t k = 0; k < g_bncf[g_bcur]; k++)
+        if (!memcmp(t[k].proj, proj, sizeof t[k].proj) && (!best || t[k].weight > best->weight)) best = &t[k];
+    if (best && best->weight >= 192) { *now = 1; *prev_proj = best->prev_proj; return best; }
+    float pn = 0.0f, bd = 0.0f;
+    for (int i = 0; i < 16; i++) pn += proj[i] * proj[i];
+    t = g_bcf[g_bcur ^ 1];
+    best = NULL;
+    for (uint32_t k = 0; k < g_bncf[g_bcur ^ 1]; k++) {
+        float d = 0.0f;
+        for (int i = 0; i < 16; i++) { const float e = t[k].proj[i] - proj[i]; d += e * e; }
+        if (d > 0.0025f * pn) continue;
+        if (!best || d < bd || (d == bd && t[k].weight > best->weight)) { best = &t[k]; bd = d; }
+    }
+    if (!best) return NULL;
+    *now = 0;
+    *prev_proj = best->proj;   /* what it was drawn with in the last frame */
+    return best;
+}
 
 void psp_ge_set_between(int on) { g_bon = on ? 1 : 0; }
 
@@ -1271,11 +1377,18 @@ void psp_ge_between_flip(void) {
     g_bcur ^= 1;
     memset(g_btab[g_bcur], 0, sizeof(bkey) * BTAB);
     g_bnsnap[g_bcur] = 0;
+    g_bncf[g_bcur] = 0;
 }
 
 void psp_ge_between_stats(uint64_t *matched, uint64_t *total) {
     *matched = g_bmatched; *total = g_btotal;
     g_bmatched = g_btotal = 0;
+}
+
+uint64_t psp_ge_between_camera_stats(void) {
+    const uint64_t c = g_bcamera;
+    g_bcamera = 0;
+    return c;
 }
 
 static uint64_t mix64(uint64_t x) {
@@ -1289,9 +1402,63 @@ static bkey *bfind(bkey *t, uint64_t key) {
     return NULL;
 }
 
+/* Of the last frame's draws from the same vertices (key base), the one that,
+ * the camera's motion taken out, is nearest to x; NULL when none is near
+ * enough or two are as near (see between_key, smooth_camera). */
+static const xsnap *between_by_camera(const xsnap *x, uint64_t base) {
+    int now = 0;
+    const float *pp;
+    const bcamf *r = bcamf_ref(x->proj, &now, &pp);
+    const float depth = sqrtf(x->avs[0] * x->avs[0] + x->avs[1] * x->avs[1] + x->avs[2] * x->avs[2]);
+    const bkey *prev = g_btab[g_bcur ^ 1];
+    const xsnap *best = NULL, *second = NULL;
+    float d1 = 0, d2 = 0;
+    int n = 0;
+    for (uint32_t occ = 0; occ < 256; occ++) {
+        const bkey *o = bfind((bkey *)prev, mix64(base + occ * 0x9E3779B97F4A7C15ull));
+        if (!o || !o->key) break;
+        const xsnap *c = &g_bsnap[g_bcur ^ 1][o->snap];
+        float p[3] = { c->avs[0], c->avs[1], c->avs[2] };
+        if (r) mul43(r->F, c->avs, 1.0f, p);
+        const float dx = p[0] - x->avs[0], dy = p[1] - x->avs[1], dz = p[2] - x->avs[2];
+        const float d = dx * dx + dy * dy + dz * dz;
+        if (!n || d < d1) { d2 = d1; second = best; d1 = d; best = c; }
+        else if (n == 1 || d < d2) { d2 = d; second = c; }
+        n++;
+    }
+    if (!best) return NULL;
+    /* The walls are drawn first, before this frame's vote is sure, and the last
+     * frame's F is off by how much the camera sped up: turning it from rest
+     * moved far walls thousands of units more than the frame before, and they
+     * were turned down while their neighbours were not, and cracked. Until the
+     * vote is sure, one counterpart alone (the same vertices and indices: the
+     * same triangle of the same mesh) is taken as it is, unless the view turned
+     * by more than a camera does in a frame. */
+    if (!now && n == 1) {
+        float inv[12], F[12];
+        if (aff_inv(best->mv, inv)) {
+            aff_mul(x->mv, inv, F);
+            if (aff_turn_ok(F)) { g_bprov = 1; return best; }
+        }
+    }
+    if (!r) return NULL;
+    /* Slack for F's own error, per unit of depth: this frame's F is exact for
+     * what stands still; the last frame's is off by how much the camera sped up. */
+    const float slack = now ? 0.005f : 0.05f;
+    const float thr = smooth_maxdist() + slack * depth;
+    if (!best || d1 > thr * thr) return NULL;
+    if (n > 1 && !(d1 * 4.0f < d2)) {
+        const float sx = best->anchor[0] - second->anchor[0], sy = best->anchor[1] - second->anchor[1],
+                    sz = best->anchor[2] - second->anchor[2];
+        if (sx * sx + sy * sy + sz * sz > 1e-6f * (1.0f + d1)) return NULL;
+    }
+    return best;
+}
+
 /* This draw's key in this frame, and its record there (made now, with the
- * matrices it is drawn with); the last frame's matrices for it, or NULL. */
-static const xsnap *between_key(uint32_t type, uint32_t count, const float anchor[3]) {
+ * matrices it is drawn with); the last frame's matrices for it, or NULL.
+ * avs: the anchor in view space (xsnap.avs). */
+static const xsnap *between_key(uint32_t type, uint32_t count, const float anchor[3], const float avs[3]) {
     if (!g_btab[0]) {
         for (int i = 0; i < 2; i++) {
             g_btab[i] = (bkey *)calloc(BTAB, sizeof(bkey));
@@ -1308,6 +1475,7 @@ static const xsnap *between_key(uint32_t type, uint32_t count, const float ancho
         e = bfind(cur, key);
         if (!e || !e->key) break;
     }
+    g_bprov = 0;
     if (!e || e->key || g_bnsnap[g_bcur] >= BTAB) return NULL;
     e->key = key;
     e->snap = g_bnsnap[g_bcur]++;
@@ -1318,6 +1486,8 @@ static const xsnap *between_key(uint32_t type, uint32_t count, const float ancho
     memcpy(x->bone, g_xf.bone, sizeof x->bone);
     memcpy(x->morph, g_xf.morph, sizeof x->morph);
     memcpy(x->anchor, anchor, sizeof x->anchor);
+    memcpy(x->mv, g_xf.mv, sizeof x->mv);
+    memcpy(x->avs, avs, sizeof x->avs);
     x->vel[0] = x->vel[1] = x->vel[2] = 0.0f;
     /* The last frame's counterpart: of its draws from the same vertices, the
      * one nearest to where it was heading (anchor + vel, see xsnap). By occurrence alone, a mesh
@@ -1341,17 +1511,20 @@ static const xsnap *between_key(uint32_t type, uint32_t count, const float ancho
         n++;
     }
     if (!n) return NULL;
+    int turned_down = 0;
     {
         const float maxdist = smooth_maxdist();
-        if (maxdist > 0.0f && d1 > maxdist * maxdist) return NULL;   /* another thing (see smooth_maxdist) */
+        if (maxdist > 0.0f && d1 > maxdist * maxdist) turned_down = 1;   /* another thing (see smooth_maxdist) */
     }
-    if (n > 1 && !(d1 * 4.0f < d2)) {
+    if (!turned_down && n > 1 && !(d1 * 4.0f < d2)) {
         /* Two as near: fine when they are drawn in one place (passes of one
          * thing), else unsure (the frame's own vertices are shown). */
         const float sx = best->anchor[0] - second->anchor[0], sy = best->anchor[1] - second->anchor[1],
                     sz = best->anchor[2] - second->anchor[2];
-        if (sx * sx + sy * sy + sz * sz > 1e-6f * (1.0f + d1)) return NULL;
+        if (sx * sx + sy * sy + sz * sz > 1e-6f * (1.0f + d1)) turned_down = 1;
     }
+    /* Turned down: once more, the camera's motion taken out (smooth_camera). */
+    if (turned_down && (!smooth_camera() || !(best = between_by_camera(x, base)))) return NULL;
     for (int i = 0; i < 3; i++) x->vel[i] = x->anchor[i] - best->anchor[i];
     return best;
 }
@@ -1410,12 +1583,14 @@ static float smooth_maxmove(void) {
     return m;
 }
 
+static int between_blend(const xsnap *o, uint32_t count, uint32_t vtype, const vlayout *L, int stride, const cvertex *v, int held);
+
 static void make_between(uint32_t type, uint32_t count, uint32_t vtype, const vlayout *L, int stride, const cvertex *v) {
     g_btotal += count;
     const int saved_need_nrm = g_need_nrm;
     g_need_nrm = 0;
-    float anchor[3];
-    {   /* the first vertex, skinned, in world space (xsnap.anchor) */
+    float anchor[3], avs[3];
+    {   /* the first vertex, skinned, in world space (xsnap.anchor) and view space (xsnap.avs) */
         const uint32_t a0 = g_ge.vaddr + vertex_index(vtype, 0) * (uint32_t)stride;
         const uint8_t *hp = vptr(a0, (uint32_t)L->stride);
         float pos[3], nrm[3];
@@ -1432,45 +1607,51 @@ static void make_between(uint32_t type, uint32_t count, uint32_t vtype, const vl
         }
         if (L->w_n) skin(hp, a0, vtype, L, pos, nrm);
         mul43(g_xf.world, pos, 1.0f, anchor);
+        mul43(g_xf.mv, pos, 1.0f, avs);
     }
-    const xsnap *o = between_key(type, count, anchor);
-    if (!o) { g_need_nrm = saved_need_nrm; return; }
-    if (!g_btri && !(g_btri = (psp_vertex *)malloc(sizeof *g_btri * 65536 * 6))) { g_need_nrm = saved_need_nrm; return; }
-
-    /* Precompute previous frame's MVP once per draw instead of 3 matrix multiplies per vertex. */
-    float prev_mv[12], prev_mvp[16];
-    compute_mv_mvp(o->world, o->view, o->proj, prev_mv, prev_mvp);
-    float keep_bone[8 * 12], keep_morph[8];
-    if (L->w_n) { memcpy(keep_bone, g_xf.bone, sizeof keep_bone); memcpy(g_xf.bone, o->bone, sizeof keep_bone); }
-    if (L->morphs > 1) { memcpy(keep_morph, g_xf.morph, sizeof keep_morph); memcpy(g_xf.morph, o->morph, sizeof keep_morph); }
-
-    static float    pc[65536][4];
-    static uint32_t pk[65536], pstamp[65536], pgen;   /* indexed draws repeat vertices: each once */
-    if (++pgen == 0) { memset(pstamp, 0, sizeof pstamp); pgen = 1; }
-    int behind = 0, jump = 0;
-    const float maxmove = smooth_maxmove(), max2 = maxmove * maxmove;
-    for (uint32_t n = 0; n < count; n++) {
-        const uint32_t k = vertex_index(vtype, n), slot = k & 0xFFFF;
-        if (pstamp[slot] != pgen || pk[slot] != k) {
-            vertex_clip_mvp(g_ge.vaddr + k * (uint32_t)stride, vtype, L, prev_mvp, pc[slot]);
-            pstamp[slot] = pgen; pk[slot] = k;
-        }
-        /* Compared on screen where both are in front of the eye and this one
-         * is near the screen (a point at the eye moves without bound). */
-        if (maxmove > 0.0f && pc[slot][3] > 1e-3f && v[n].c[3] > 1e-3f &&
-            fabsf(v[n].c[0]) <= 1.5f * v[n].c[3] && fabsf(v[n].c[1]) <= 1.5f * v[n].c[3]) {
-            const float dx = pc[slot][0] / pc[slot][3] - v[n].c[0] / v[n].c[3];
-            const float dy = pc[slot][1] / pc[slot][3] - v[n].c[1] / v[n].c[3];
-            if (dx * dx + dy * dy > max2) { jump = 1; break; }
-        }
-        g_bv[n] = v[n];
-        for (int i = 0; i < 4; i++) g_bv[n].c[i] = 0.5f * (pc[slot][i] + v[n].c[i]);
+    const xsnap *o = between_key(type, count, anchor, avs);
+    const int camera = g_bon && smooth_camera();
+    if ((!o && !camera) || (!g_btri && !(g_btri = (psp_vertex *)malloc(sizeof *g_btri * 65536 * 6)))) {
+        g_need_nrm = saved_need_nrm;
+        return;
     }
-    if (L->w_n) memcpy(g_xf.bone, keep_bone, sizeof keep_bone);
-    if (L->morphs > 1) memcpy(g_xf.morph, keep_morph, sizeof keep_morph);
+    /* A draw that moved as the camera did (or was taken before F was sure, see
+     * between_by_camera) is not held to smooth_maxmove: turning fast, the
+     * camera moved some triangles of a wall further on screen than that and
+     * not others, and those shown where they are now cracked from the rest. */
+    int now = 0;
+    const float *pp = NULL;
+    const bcamf *r = camera ? bcamf_ref(g_xf.proj, &now, &pp) : NULL;
+    int held = 1;
+    if (o && camera) {
+        float inv[12], F[12];
+        if (aff_inv(o->mv, inv)) {
+            aff_mul(g_xf.mv, inv, F);
+            if (aff_turn_ok(F) && (g_bprov || (r && now && aff_near(F, r->F)))) held = 0;
+        }
+    }
+    int jump = o ? between_blend(o, count, vtype, L, stride, v, held) : 1;
+    if (o && !jump && camera) bcamf_vote(g_xf.mv, g_xf.proj, o, count);
+    if (jump && camera) {
+        /* No counterpart, or not a believable one: move it with the camera
+         * alone, its last-frame model-view being F^-1 * MV (smooth_camera). */
+        static xsnap syn;
+        float inv[12];
+        if (r && aff_inv(r->F, inv)) {
+            static const float ident[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+            aff_mul(inv, g_xf.mv, syn.world);
+            memcpy(syn.view, ident, sizeof syn.view);
+            memcpy(syn.proj, pp, sizeof syn.proj);
+            memcpy(syn.bone, g_xf.bone, sizeof syn.bone);
+            memcpy(syn.morph, g_xf.morph, sizeof syn.morph);
+            jump = between_blend(&syn, count, vtype, L, stride, v, !(now && aff_turn_ok(r->F)));
+            if (!jump) g_bcamera += count;
+        }
+    }
     g_need_nrm = saved_need_nrm;
     if (jump) return;   /* psp_render_between_v stays NULL: drawn as this frame has it */
 
+    int behind = 0;
     for (uint32_t n = 0; n < count; n++) {
         if (in_front(&g_bv[n])) clip_to_screen(g_bv[n].c, &g_bv[n].v);
         else behind = 1;
@@ -1495,6 +1676,44 @@ static void make_between(uint32_t type, uint32_t count, uint32_t vtype, const vl
         psp_render_between_n = (int)m;
     }
     g_bmatched += count;
+}
+
+/* This draw's vertices halfway between under o (the last frame's matrices)
+ * and as they are now, into g_bv; 1 when one moves too far on screen
+ * (smooth_maxmove, when held to it), and then g_bv is not to be used. */
+static int between_blend(const xsnap *o, uint32_t count, uint32_t vtype, const vlayout *L, int stride, const cvertex *v, int held) {
+    /* Precompute previous frame's MVP once per draw instead of 3 matrix multiplies per vertex. */
+    float prev_mv[12], prev_mvp[16];
+    compute_mv_mvp(o->world, o->view, o->proj, prev_mv, prev_mvp);
+    float keep_bone[8 * 12], keep_morph[8];
+    if (L->w_n) { memcpy(keep_bone, g_xf.bone, sizeof keep_bone); memcpy(g_xf.bone, o->bone, sizeof keep_bone); }
+    if (L->morphs > 1) { memcpy(keep_morph, g_xf.morph, sizeof keep_morph); memcpy(g_xf.morph, o->morph, sizeof keep_morph); }
+
+    static float    pc[65536][4];
+    static uint32_t pk[65536], pstamp[65536], pgen;   /* indexed draws repeat vertices: each once */
+    if (++pgen == 0) { memset(pstamp, 0, sizeof pstamp); pgen = 1; }
+    int jump = 0;
+    const float maxmove = held ? smooth_maxmove() : 0.0f, max2 = maxmove * maxmove;
+    for (uint32_t n = 0; n < count; n++) {
+        const uint32_t k = vertex_index(vtype, n), slot = k & 0xFFFF;
+        if (pstamp[slot] != pgen || pk[slot] != k) {
+            vertex_clip_mvp(g_ge.vaddr + k * (uint32_t)stride, vtype, L, prev_mvp, pc[slot]);
+            pstamp[slot] = pgen; pk[slot] = k;
+        }
+        /* Compared on screen where both are in front of the eye and this one
+         * is near the screen (a point at the eye moves without bound). */
+        if (maxmove > 0.0f && pc[slot][3] > 1e-3f && v[n].c[3] > 1e-3f &&
+            fabsf(v[n].c[0]) <= 1.5f * v[n].c[3] && fabsf(v[n].c[1]) <= 1.5f * v[n].c[3]) {
+            const float dx = pc[slot][0] / pc[slot][3] - v[n].c[0] / v[n].c[3];
+            const float dy = pc[slot][1] / pc[slot][3] - v[n].c[1] / v[n].c[3];
+            if (dx * dx + dy * dy > max2) { jump = 1; break; }
+        }
+        g_bv[n] = v[n];
+        for (int i = 0; i < 4; i++) g_bv[n].c[i] = 0.5f * (pc[slot][i] + v[n].c[i]);
+    }
+    if (L->w_n) memcpy(g_xf.bone, keep_bone, sizeof keep_bone);
+    if (L->morphs > 1) memcpy(g_xf.morph, keep_morph, sizeof keep_morph);
+    return jump;
 }
 
 static void draw_prim(uint32_t type, uint32_t count) {

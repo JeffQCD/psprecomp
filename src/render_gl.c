@@ -2758,10 +2758,12 @@ static void play_smooth(gframe *f, int behind) {
     if (((g_smooth_frames + g_alone_frames) % 600) == 0) {
         uint64_t matched, total;
         psp_ge_between_stats(&matched, &total);
+        const uint64_t camera = psp_ge_between_camera_stats();
         fprintf(stderr, "render_gl: in-between frames for %llu of the last 600 frames, %.0f%% of 3D vertices "
-                "known from the frame before, %llu of %llu gaps between pictures off by > 4 ms "
+                "known from the frame before (%.1f%% by the camera alone), %llu of %llu gaps between pictures off by > 4 ms "
                 "(alone: %llu no present, %llu from memory, %llu after one, %llu late)\n",
                 (unsigned long long)g_smooth_frames, total ? 100.0 * (double)matched / (double)total : 0.0,
+                total ? 100.0 * (double)camera / (double)total : 0.0,
                 (unsigned long long)g_uneven, (unsigned long long)g_shows,
                 (unsigned long long)g_why_nopresent, (unsigned long long)g_why_memory, (unsigned long long)g_why_noprev,
                 (unsigned long long)g_why_late);
