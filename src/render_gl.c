@@ -251,6 +251,23 @@ typedef struct {
 
 enum { MODE_TEX = 1, MODE_TEXALPHA = 2, MODE_DOUBLE = 4, MODE_FOG = 8, MODE_ATEST = 16, MODE_CLEAR = 32 };
 
+/* Depth test ALWAYS without depth writes (no stencil here) changes nothing, but Mesa's
+ * V3D driver turns early-Z off for the whole frame on it: run such draws untested
+ * instead. Same pixels. Opt-out: MHFU_EZ_ALWAYS=0. Linux ARM64 boards only. */
+#if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+#define RGL_SBC 1
+#else
+#define RGL_SBC 0
+#endif
+static int ez_always_enabled(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("MHFU_EZ_ALWAYS"); on = RGL_SBC && !(e && *e == '0'); }
+    return on;
+}
+static inline int depth_test_on(const gstate *s) {
+    return s->depth_test && !(s->depth_func == 0x0207 /* GL_ALWAYS */ && !s->depth_mask && ez_always_enabled());
+}
+
 /* The command stream. Every command starts with its op and size. */
 enum { C_FB_NEW = 1, C_FB_FREE, C_FB_BIND, C_TEX_NEW, C_TEX_FREE, C_DRAW, C_PRESENT };
 
@@ -1959,8 +1976,9 @@ static void apply(const gstate *s) {
         if (!o || memcmp(o->bcol, s->bcol, sizeof s->bcol) || !o->blend)
             glBlendColor(s->bcol[0], s->bcol[1], s->bcol[2], s->bcol[3]);
     }
-    if (!o || o->depth_test != s->depth_test) { if (s->depth_test) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST); }
-    if (s->depth_test && (!o || o->depth_func != s->depth_func || !o->depth_test)) glDepthFunc((GLenum)s->depth_func);
+    const int dt = depth_test_on(s), odt = o ? depth_test_on(o) : -1;
+    if (odt != dt) { if (dt) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST); }
+    if (dt && (!o || o->depth_func != s->depth_func || !odt)) glDepthFunc((GLenum)s->depth_func);
     if (!o || o->depth_mask != s->depth_mask) glDepthMask((GLboolean)s->depth_mask);
     if (!o || o->cull_mode != s->cull_mode) {
         if (s->cull_mode) {
@@ -2037,7 +2055,19 @@ static void fb_free(int id) {
     memset(f, 0, sizeof *f);
 }
 
+/* Set when fb_bind() has just TLB-cleared the whole letterboxed window and nothing has
+ * been drawn since: the game's first full-screen clear can then clear depth unscissored
+ * (Mesa keeps it a TLB clear instead of an ALWAYS-depth quad that disables early-Z for
+ * the whole frame). Opt-out: MHFU_FULL_CLEAR=0. Linux ARM64 boards only. */
+static int g_dir_fresh;
+static int full_clear_enabled(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("MHFU_FULL_CLEAR"); on = RGL_SBC && !(e && *e == '0'); }
+    return on;
+}
+
 static void fb_bind(int id) {
+    g_dir_fresh = 0;
     if (id >= g_nrfb || !g_rfb[id].fbo) return;
     if (g_direct && id == g_dir_fb) {
         const int psp_w = g_rfb[id].w / g_scale;
@@ -2056,6 +2086,7 @@ static void fb_bind(int id) {
             glDepthMask(1);
             glClearColor(0, 0, 0, 1);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            g_dir_fresh = 1;
         }
         glEnable(GL_SCISSOR_TEST);
         g_cur_fb_w = g_rfb[id].w;
@@ -2307,12 +2338,16 @@ static inline int perf_enabled(void) {
     return g_perf_on;
 }
 
+#include "render_gl_perfmon.h"   /* Pi: V3D performance counters (MHFU_PERF=3) */
+
 static void perf_on_present(void) {
     const int pmode = perf_enabled();
     if (!pmode) return;
+    if (pmode >= 3) pm_frame_end();
     const uint64_t t_sub = host_deadline_us();
     glFinish();
     const uint64_t t_fin = host_deadline_us();
+    if (pmode >= 3) pm_frame_next();
     const uint64_t gl_us = g_perf_t0 ? (t_sub - g_perf_t0 - g_pf_scene_us) : 0;
     const uint64_t gpu_us = (t_fin - t_sub) + g_pf_scene_us;
     const uint64_t ge_us = psp_ge_perf_take_us();
@@ -2372,6 +2407,7 @@ static void perf_on_present(void) {
             memset(g_perf_prog_d, 0, sizeof g_perf_prog_d);
             memset(g_perf_prog_v, 0, sizeof g_perf_prog_v);
             g_perf_at_blend_noz = g_perf_at_dbl = g_perf_at_nota = 0;
+            if (pmode >= 3) pm_report();
         }
         fflush(stderr);
         g_perf_n = g_perf_frame_us = g_perf_frame_max = 0;
@@ -2423,7 +2459,7 @@ static int try_hw_clear(const c_draw *c, const gbuf *vtx, int between) {
 
     const int vis_w = (g_cur_fb_w >= SW * g_scale) ? SW * g_scale : g_cur_fb_w;
     const int full = (rx0 <= 0 && ry0 <= 0 && rx1 >= vis_w && ry1 >= g_cur_fb_h);
-    int disable_sc = 0;
+    int disable_sc = 0, split = 0;
     if (g_direct) {
         const float sxk = g_dir_w / (float)(SW * g_scale), syk = g_dir_h / (float)(SH * g_scale);
         const int bx0 = (int)floorf(g_dir_x0 + 0.5f), bx1 = (int)floorf(g_dir_x0 + g_dir_w + 0.5f);
@@ -2440,6 +2476,9 @@ static int try_hw_clear(const c_draw *c, const gbuf *vtx, int between) {
         disable_sc = (full && bx0 == 0 && by0 == 0 && bx1 == g_dir_ww && by1 == g_dir_wh);
         if (disable_sc) glDisable(GL_SCISSOR_TEST);
         else { glEnable(GL_SCISSOR_TEST); glScissor(wx0, g_dir_wh - wy1, wx1 - wx0, wy1 - wy0); }
+        /* Letterboxed full-screen clear right after fb_bind()'s window clear: depth
+         * outside the game area is never tested (every draw is scissored into it). */
+        split = !disable_sc && full && g_dir_fresh && c->s.depth_mask && full_clear_enabled();
     } else {
         disable_sc = full;
         if (disable_sc) glDisable(GL_SCISSOR_TEST);
@@ -2469,7 +2508,19 @@ static int try_hw_clear(const c_draw *c, const gbuf *vtx, int between) {
         const int has_stencil = g_direct ? !g_host.gles : use_depth24();
         bits |= GL_DEPTH_BUFFER_BIT | (has_stencil ? GL_STENCIL_BUFFER_BIT : 0);
     }
-    if (bits) glClear(bits);
+    if (split) {
+        /* Depth, plus the color when it is the bars' black, over the whole window:
+         * a TLB clear. Any other color stays scissored and color-only (depth test
+         * off: Mesa's clear quad then leaves the job's early-Z alone). */
+        const GLbitfield whole = (rgba0 & 0x00FFFFFFu) == 0 ? bits : (bits & ~(GLbitfield)GL_COLOR_BUFFER_BIT);
+        glDisable(GL_SCISSOR_TEST);
+        glClear(whole);
+        glEnable(GL_SCISSOR_TEST);
+        if (bits & ~whole) { glClear(bits & ~whole); g_dir_fresh = 0; }
+    } else {
+        if (bits) glClear(bits);
+        if (bits && !disable_sc) g_dir_fresh = 0;
+    }
     if (disable_sc) glEnable(GL_SCISSOR_TEST);
     g_applied_valid = 0;
     g_pf_clears++;
@@ -2629,6 +2680,7 @@ static void play(gframe *f, int what, const gbuf *vtx) {
             if (!g_cur_fb_h) break;
             if (try_hw_clear(c, vtx, (what & PLAY_BETWEEN) != 0)) break;
             apply(&c->s);
+            g_dir_fresh = 0;
             if (what & PLAY_BETWEEN) {
                 if (c->bcount) {
                     g_pf_draws++; g_pf_verts += c->bcount;
@@ -2658,6 +2710,7 @@ static void play(gframe *f, int what, const gbuf *vtx) {
         case C_PRESENT:
             present((const c_present *)h);
             g_cur_fb_w = g_cur_fb_h = 0;
+            g_dir_fresh = 0;
             break;
         }
     }
