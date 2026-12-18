@@ -1373,7 +1373,15 @@ static const bcamf *bcamf_ref(const float proj[16], int *now, const float **prev
 
 void psp_ge_set_between(int on) { g_bon = on ? 1 : 0; }
 
+#if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+#define GE_BETWEEN_FAST 1
+static int bx_flip(void);               /* ge_between_fast.h */
+#endif
+
 void psp_ge_between_flip(void) {
+#ifdef GE_BETWEEN_FAST
+    if (bx_flip()) return;
+#endif
     if (!g_btab[0]) return;
     g_bcur ^= 1;
     memset(g_btab[g_bcur], 0, sizeof(bkey) * BTAB);
@@ -1586,7 +1594,14 @@ static float smooth_maxmove(void) {
 
 static int between_blend(const xsnap *o, uint32_t count, uint32_t vtype, const vlayout *L, int stride, const cvertex *v, int held);
 
+#ifdef GE_BETWEEN_FAST
+#include "ge_between_fast.h"
+#endif
+
 static void make_between(uint32_t type, uint32_t count, uint32_t vtype, const vlayout *L, int stride, const cvertex *v) {
+#ifdef GE_BETWEEN_FAST
+    if (bx_on()) { bx_make_between(type, count, vtype, L, stride, v); return; }
+#endif
     g_btotal += count;
     const int saved_need_nrm = g_need_nrm;
     g_need_nrm = 0;
