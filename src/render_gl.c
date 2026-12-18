@@ -1520,6 +1520,10 @@ enum {
     PROG_MOD_ATEST,
     PROG_GEN_NOATEST,
     PROG_GEN_ATEST,
+#if RGL_SBC
+    PROG_WHITE_A,        /* render_gl_white.h */
+    PROG_WHITE_FLAT,
+#endif
     PROG_COUNT
 };
 
@@ -1825,6 +1829,9 @@ static GLuint new_compressed(int w, int h, GLenum fmt, GLsizei bytes, const void
     return t;
 }
 
+static int pick_prog(const gstate *s, float *aref_out);
+#include "render_gl_white.h"   /* Pi: cheaper shaders for white layers */
+
 static int setup(void) {
     if (g_host.init(g_host.user) != 0) return -1;
     if (load_gl() != 0) return -1;
@@ -1843,7 +1850,10 @@ static int setup(void) {
     const char *const fs_list[PROG_COUNT] = {
         FS_NOTEX_NOFOG, FS_MOD_NOFOG, FS_MOD_FOG,
         FS_MOD_ATEST_GT_NOFOG, FS_MOD_ATEST_GT_FOG,
-        FS_MOD_ATEST, FS_GEN_NOATEST, FS_GEN_ATEST
+        FS_MOD_ATEST, FS_GEN_NOATEST, FS_GEN_ATEST,
+#if RGL_SBC
+        FS_WHITE_A, FS_WHITE_FLAT,
+#endif
     };
     for (int i = 0; i < PROG_COUNT; i++) {
         GLuint p = program(VS_DRAW, fs_list[i]);
@@ -1859,6 +1869,7 @@ static int setup(void) {
         g_progs[i].u_yflip = glGetUniformLocation(p, "u_yflip");
         g_progs[i].valid   = 0;
     }
+    white_setup();
     g_cur_prog = -1;
 
     g_blit = program(VS_BLIT, FS_BLIT);
@@ -1939,7 +1950,7 @@ static void bind_texture(const gstate *s) {
 static void apply(const gstate *s) {
     const gstate *o = g_applied_valid ? &g_applied : NULL;
     float aref = 0.0f;
-    const int pi = pick_prog(s, &aref);
+    const int pi = white_prog(pick_prog(s, &aref));
     rprog *rp = &g_progs[pi];
     if (g_cur_prog != pi) {
         glUseProgram(rp->prog);
@@ -1970,6 +1981,7 @@ static void apply(const gstate *s) {
         glUniform1f(rp->u_yflip, yf);
         rp->yflip = yf;
     }
+    white_uniforms();
     rp->valid = 1;
     if (!o || o->blend != s->blend) { if (s->blend) glEnable(GL_BLEND); else glDisable(GL_BLEND); }
     if (s->blend) {
@@ -2417,6 +2429,7 @@ static void perf_on_present(void) {
                     (double)g_perf_prog_d[6]/n, (double)g_perf_prog_v[6]/n,
                     (double)g_perf_prog_d[7]/n, (double)g_perf_prog_v[7]/n,
                     (double)g_perf_at_blend_noz/n, (double)g_perf_at_dbl/n, (double)g_perf_at_nota/n);
+            white_report(g_perf_prog_d, g_perf_prog_v, n);
             memset(g_perf_prog_d, 0, sizeof g_perf_prog_d);
             memset(g_perf_prog_v, 0, sizeof g_perf_prog_v);
             g_perf_at_blend_noz = g_perf_at_dbl = g_perf_at_nota = 0;
@@ -2687,6 +2700,7 @@ static void play(gframe *f, int what, const gbuf *vtx) {
             if (fl_t0)
                 psp_framelog_event(PSP_FL_TEX, c->gl_fmt ? c->bytes : (uint64_t)c->w * (uint64_t)c->hgt * 4u,
                                    psp_framelog_now_us() - fl_t0);
+            white_note_tex(c->id, c->gl_fmt ? NULL : c->pixels, (size_t)c->w * (size_t)c->hgt);
             free(c->pixels);
             c->pixels = NULL;                /* made once, even when the frame is played twice */
             g_applied_valid = 0;             /* the texture binding moved */
@@ -2695,6 +2709,7 @@ static void play(gframe *f, int what, const gbuf *vtx) {
         case C_TEX_FREE: {
             const int id = ((const c_id *)h)->id;
             if (id < g_nrtex && g_rtex[id]) { glDeleteTextures(1, &g_rtex[id]); g_rtex[id] = 0; }
+            white_note_tex(id, NULL, 0);
             g_applied_valid = 0;
             break;
         }
@@ -2702,6 +2717,8 @@ static void play(gframe *f, int what, const gbuf *vtx) {
             const c_draw *c = (const c_draw *)h;
             if (!g_cur_fb_h) break;
             if (try_hw_clear(c, vtx, (what & PLAY_BETWEEN) != 0)) break;
+            if (what & PLAY_BETWEEN) white_select(&c->s, vtx, c->bfirst, c->bcount);
+            else white_select(&c->s, vtx, c->first, c->count);
             apply(&c->s);
             g_dir_fresh = 0;
             if (what & PLAY_BETWEEN) {
