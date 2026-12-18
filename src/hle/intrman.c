@@ -53,6 +53,24 @@
 static long long g_vblank_start_ns;
 static uint64_t  g_vblanks_done;
 
+#if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+#define VBLANK_SLEW_NS     (VBLANK_PERIOD_NS / 1000)
+static int64_t g_vblank_shift;      /* still to move, shared with the render thread */
+
+void psp_intr_vblank_shift(int64_t ns) { __atomic_store_n(&g_vblank_shift, ns, __ATOMIC_RELAXED); }
+
+static void vblank_slew(uint64_t periods) {
+    const int64_t left = __atomic_load_n(&g_vblank_shift, __ATOMIC_RELAXED);
+    if (!left) return;
+    const int64_t most = (int64_t)(periods > VBLANK_CATCHUP ? VBLANK_CATCHUP : periods) * VBLANK_SLEW_NS;
+    const int64_t step = left > most ? most : left < -most ? -most : left;
+    g_vblank_start_ns += step;
+    __atomic_fetch_sub(&g_vblank_shift, step, __ATOMIC_RELAXED);
+}
+#else
+static void vblank_slew(uint64_t periods) { (void)periods; }
+#endif
+
 static long long intr_now_ns(void) {
     struct timespec ts;
 #ifdef _WIN32
@@ -73,6 +91,7 @@ static int vblanks_due(void) {
     uint64_t n = passed - g_vblanks_done;
     if (n > VBLANK_CATCHUP) n = VBLANK_CATCHUP;
     g_vblanks_done = passed;
+    vblank_slew(n);
     return (int)n;
 }
 

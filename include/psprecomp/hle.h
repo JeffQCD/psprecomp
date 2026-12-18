@@ -288,6 +288,12 @@ void psp_intr_tick(void);
  * game drives that the HLE does not model, such as timers with handlers.
  * NULL removes it. */
 void psp_intr_set_host_tick(void (*fn)(void));
+#if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+/* Move the VBLANK clock by ns (> 0: later), 0.1% of a period at each VBLANK so
+ * the game never sees a jump; replaces what was left of the last one. From any
+ * thread. For a host that shows pictures in step with a real display. */
+void psp_intr_vblank_shift(int64_t ns);
+#endif
 
 /* 0 until a game registers a handler, and the first number worth looking at
  * when a wait never ends. */
