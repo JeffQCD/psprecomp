@@ -242,6 +242,41 @@ static uint64_t g_audio_due_us[AUDIO_CHANNELS];
  * seconds. 35 ms covers a 30 fps frame; more is heard as the sound lagging
  * the picture. */
 #define AUDIO_LEAD_US 35000u
+
+/* Raspberry Pi 4: wait on the sound the host really has queued, not on the
+ * clock. The TV takes slightly less than 44,100 frames a second, so by the clock
+ * the queue grows without end (55 to 107 ms in a minute), and 35 ms ran dry for
+ * 5-20 ms whenever the main thread kept the CPU. MHFU_NO_AUDIO_LEAD=1: the clock. */
+#if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+#define AUDIO_QUEUE_FRAMES 2425u      /* 55 ms */
+#define AUDIO_STALL_US     200000u    /* the output stopped taking sound */
+static psp_audio_queued_fn g_audio_queued;
+void psp_audio_set_queued(psp_audio_queued_fn fn) {
+    const char *e = getenv("MHFU_NO_AUDIO_LEAD");
+    g_audio_queued = e && *e && *e != '0' ? NULL : fn;
+    fprintf(stderr, "audio: paced by the %s\n", g_audio_queued ? "output queue, 55 ms" : "clock, 35 ms");
+}
+
+/* 1: waited for the queue. 0: there is none to go by, use the clock. */
+static int audio_wait_queue(uint32_t ch, uint32_t samples) {
+    if (!g_audio_queued) return 0;
+    const uint32_t most = samples > AUDIO_QUEUE_FRAMES ? samples : AUDIO_QUEUE_FRAMES;
+    uint32_t last = g_audio_queued((int)ch), now;
+    uint64_t moved = host_now_us();
+    while ((now = g_audio_queued((int)ch)) > most) {
+        if (now != last) { last = now; moved = host_now_us(); }
+        else if (host_now_us() - moved > AUDIO_STALL_US) {
+            fprintf(stderr, "audio: the output stalled, paced by the clock from here\n");
+            g_audio_queued = NULL;
+            return 0;
+        }
+        psp_threadman_yield();
+    }
+    return 1;
+}
+#else
+static int audio_wait_queue(uint32_t ch, uint32_t samples) { (void)ch; (void)samples; return 0; }
+#endif
 #endif
 
 static void output_blocking(int panned) {
@@ -253,7 +288,7 @@ static void output_blocking(int panned) {
     audio_emit(panned);
     const uint64_t play_us = (uint64_t)samples * 1000000u / 44100u;
 #if PSPRECOMP_REAL_THREADS
-    if (ch < AUDIO_CHANNELS) {
+    if (ch < AUDIO_CHANNELS && !audio_wait_queue(ch, samples)) {
         uint64_t now = host_now_us();
         if (g_audio_due_us[ch] < now) g_audio_due_us[ch] = now;   /* underrun */
         g_audio_due_us[ch] += play_us;

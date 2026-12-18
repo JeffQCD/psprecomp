@@ -199,6 +199,13 @@ typedef void (*psp_audio_sink_fn)(int ch, const int16_t *pcm, uint32_t frames,
                                   int stereo, int vol_l, int vol_r);
 void psp_audio_set_sink(psp_audio_sink_fn fn);
 
+/* Linux ARM64 only: how many frames of a channel the host has yet to play. With
+ * it, a blocking output waits on that queue instead of on the clock. */
+#if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+typedef uint32_t (*psp_audio_queued_fn)(int ch);
+void psp_audio_set_queued(psp_audio_queued_fn fn);
+#endif
+
 void psp_threadman_init(void);
 void psp_threadman_register(void);
 /* ThreadMan reset is a quiescent-host operation: all guest threads must have
