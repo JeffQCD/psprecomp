@@ -2760,6 +2760,11 @@ static uint64_t g_smooth_frames, g_alone_frames;
 static uint64_t g_why_nopresent, g_why_memory, g_why_noprev, g_why_late;   /* frames shown alone */
 static uint64_t g_last_shown, g_shows, g_uneven;   /* pictures shown, and gaps between them off by > 4 ms */
 
+static int g_swap_held;      /* 1: leave the next in-between out; 2: just did (render thread only) */
+#if RGL_SBC
+void psp_render_gl_swap_held(void) { g_swap_held = 1; }
+#endif
+
 static const c_present *find_present(const gframe *f) {
     const c_present *p = NULL;
     for (size_t at = 0; at < f->cmd.n; ) {
@@ -2799,6 +2804,8 @@ static void play_smooth(gframe *f, int behind) {
         adaptive = (e && *e == '0') ? 0 : 1;
     }
     if (!adaptive) behind = 0;
+    else if (g_swap_held == 1) { behind = 1; g_swap_held = 2; }
+    else if (g_swap_held == 2) { behind = 0; g_swap_held = 0; }   /* one late picture, one left out */
 
     const c_present *p = find_present(f);
     int between = 0;

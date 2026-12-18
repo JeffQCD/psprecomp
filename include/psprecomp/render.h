@@ -173,6 +173,11 @@ void psp_render_gl_overlay_scaled(const uint32_t *rgba, int w, int h, int dst_w,
  * game frame later. Any time, from any thread. */
 void psp_render_gl_set_interpolation(int on);
 int  psp_render_gl_interpolation(void);
+#if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+/* The host, from its swap: the picture before missed a refresh and held this
+ * one up. The next in-between frame is left out, before the game has to wait. */
+void psp_render_gl_swap_held(void);
+#endif
 
 /* The GE side of in-between frames. While on, ge.c knows each 3D draw again
  * in the next frame (by its vertex and index addresses, format, count and
