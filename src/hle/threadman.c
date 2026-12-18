@@ -253,6 +253,7 @@ static int             g_baton_owned;
  * below); a thread that is waiting there has nowhere else to be, so it takes
  * the baton as soon as it is free -- the wait cannot be a deadlock. */
 static int             g_baton_waiters;
+static int             g_baton_returning;  /* back from a park, waiting to take the CPU again */
 static uint64_t        g_baton_takes;      /* every acquisition, by anyone */
 #endif
 static uint64_t        g_handovers;        /* parks that handed the CPU over */
@@ -424,8 +425,10 @@ static int park_us(uint64_t timeout_us) {
          * -- see handover_wait_locked(). */
         int handed = (g_baton_takes != takes0);   /* someone ran while we were parked */
         int expired = 0;
+        g_baton_returning++;
         if (cpu_wanted_locked()) { expired = handover_wait_locked(); handed = 1; }
         while (g_baton_owned) host_cond_wait(&g_baton_cv, &g_baton_m);
+        g_baton_returning--;
         g_baton_owned = 1;
         g_switches++;
         host_mutex_unlock(&g_baton_m);
@@ -559,6 +562,7 @@ void psp_threadman_reset(void) {
     g_baton_owned = 1;
     host_mutex_unlock(&g_baton_m);
     g_baton_waiters = 0;
+    g_baton_returning = 0;
     g_baton_takes = 0;
 #endif
     g_tls_depth = 1;
@@ -602,6 +606,56 @@ static void boot_record(void) {
  * caller: it is the guest saying "let a frame pass", which on one core means
  * "let the others run". */
 void psp_threadman_yield(void) { park_for(W_DELAY, TICK_US); }
+
+#if PSPRECOMP_REAL_THREADS && defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+/* A background thread: see hle.h. The CPU goes to whoever waits for it, at most
+ * once per slice and never inside a critical section. */
+#define BG_SLICE_US   1000
+#define BG_POLL_EVERY 64            /* back edges between looks at the clock */
+static char     g_bg_name[32];
+static uint64_t g_bg_since, g_bg_yields;
+static uint32_t g_bg_polls;
+
+void psp_threadman_set_background(const char *name) {
+    snprintf(g_bg_name, sizeof g_bg_name, "%s", name ? name : "");
+}
+
+static int is_background(const psp_thread *t) {
+    return t && g_bg_name[0] && !strcmp(t->name, g_bg_name);
+}
+
+static void background_begin(const psp_thread *t) {
+    if (!is_background(t)) return;
+    g_bg_since = host_deadline_us();
+    g_bg_yields = 0;
+    psp_ge_loop_arm(1);
+}
+
+static void background_end(const psp_thread *t) {
+    if (!is_background(t)) return;
+    psp_ge_loop_arm(0);
+    fprintf(stderr, "thread %u gave the CPU away %llu times\n", t->uid, (unsigned long long)g_bg_yields);
+}
+
+void psp_threadman_background_poll(void) {
+    if (!is_background(g_tls_me)) return;
+    if (!psp_loop_pending) psp_ge_loop_arm(1);      /* a delivered callback took it down */
+    if (++g_bg_polls % BG_POLL_EVERY || psp_threadman_intr_disabled()) return;
+    if (host_deadline_us() - g_bg_since < BG_SLICE_US) return;
+    host_mutex_lock(&g_baton_m);
+    int wanted = g_baton_waiters > 0 || g_baton_returning > 0;
+    host_mutex_unlock(&g_baton_m);
+    if (!wanted) return;
+    g_bg_yields++;
+    psp_ge_loop_arm(0);                             /* the others' loops need not call in */
+    psp_threadman_yield();
+    psp_ge_loop_arm(1);
+    g_bg_since = host_deadline_us();
+}
+#else
+#define background_begin(t) ((void)0)
+#define background_end(t)   ((void)0)
+#endif
 
 void psp_threadman_frame_wait(void) {
     deliver_tick();
@@ -846,9 +900,11 @@ static void *guest_thread_main(void *arg) {
     if (setjmp(t->unwind) == 0) {
         t->unwind_set = 1;
         check_terminated(); /* A request can arrive before our first CPU turn. */
+        background_begin(t);
         psp_call_from_host(t->entry);
         t->exit_status = psp_cpu.r[PSP_REG_V0];
     }
+    background_end(t);
     /* Landing here with a nonzero setjmp result means the thread was unwound --
      * by ExitThread, ExitDeleteThread or TerminateThread, each of which set
      * exit_status on the way in. */

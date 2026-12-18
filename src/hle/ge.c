@@ -665,10 +665,26 @@ void psp_ge_reset(void) {
     g_next_id = 0x00080000u;
 }
 
+#if PSPRECOMP_REAL_THREADS && defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+/* The loops call in for a background thread as well (threadman.c). Under the
+ * lock, so that a callback raised meanwhile keeps its flag. */
+void psp_ge_loop_arm(int on) {
+    host_mutex_lock(&g_plock);
+    psp_loop_pending = on || g_pending_n > 0;
+    host_mutex_unlock(&g_plock);
+}
+static void ge_loop_poll(void) {
+    psp_ge_deliver_pending();
+    if (!g_ge_delivering) psp_threadman_background_poll();
+}
+#else
+#define ge_loop_poll psp_ge_deliver_pending
+#endif
+
 static void ge_watch_init(void);
 void psp_ge_init(void) {
     psp_ge_reset(); ge_watch_init(); psp_render_trace_init();
-    psp_set_loop_poll(psp_ge_deliver_pending);   /* PSP_LOOP: a callback the GE thread raised */
+    psp_set_loop_poll(ge_loop_poll);   /* PSP_LOOP: a callback the GE thread raised */
 }
 
 static uint64_t g_async_waits, g_async_wait_us;   /* the GE thread's (below) */

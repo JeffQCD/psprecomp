@@ -227,6 +227,15 @@ void psp_threadman_yield(void);
 /* Park for `us` of virtual time, as sceKernelDelayThread does. For HLE calls
  * that block on hardware for a known time, such as blocking audio output. */
 void psp_threadman_delay(uint64_t us);
+#if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+/* Linux ARM64 only: the guest thread of this name gives the CPU away from inside
+ * its loops too, when another thread wants it. For a low-priority worker that
+ * computes for long without a wait: hardware preempts it, this scheduler does
+ * not. NULL: none. */
+void psp_threadman_set_background(const char *name);
+void psp_threadman_background_poll(void);       /* at a loop's back edge (ge.c's hook) */
+void psp_ge_loop_arm(int on);                   /* have the loops call the hook */
+#endif
 void psp_threadman_frame_wait(void);
 
 /* Interrupt masking is per thread, and the cookie is the previous state --
