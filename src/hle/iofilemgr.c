@@ -24,6 +24,7 @@
 #define _BSD_SOURCE     /* funopen (iso_open), in bionic's stdio.h */
 #endif
 #include "psprecomp/hle.h"
+#include "psprecomp/framelog.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -391,7 +392,15 @@ static void hle_Close(void) {
 }
 
 /* Read `size` bytes at the handle's position into guest memory. */
+static uint32_t do_read_raw(io_file *h, uint32_t dst, uint32_t size);
 static uint32_t do_read(io_file *h, uint32_t dst, uint32_t size) {
+    if (!PSP_FL_ON()) return do_read_raw(h, dst, size);
+    const uint64_t t0 = psp_framelog_now_us();     /* MHFU_FRAMELOG: disc reads per frame */
+    const uint32_t got = do_read_raw(h, dst, size);
+    psp_framelog_event(PSP_FL_ISO, got < 0x80000000u ? got : 0, psp_framelog_now_us() - t0);
+    return got;
+}
+static uint32_t do_read_raw(io_file *h, uint32_t dst, uint32_t size) {
     if (!size) return 0;
     if (h->on_disc) {
         uint64_t left = h->pos < h->size ? h->size - h->pos : 0;

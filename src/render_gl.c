@@ -28,6 +28,7 @@
 #include "psprecomp/render.h"
 #include "psprecomp/mem.h"
 #include "psprecomp/hle.h"
+#include "psprecomp/framelog.h"
 
 #include "hle/host_thread.h"
 
@@ -1742,6 +1743,7 @@ static GLuint compile(GLenum type, const char *body) {
 }
 
 static GLuint program(const char *vs, const char *fs) {
+    const uint64_t fl_t0 = PSP_FL_ON() ? psp_framelog_now_us() : 0;   /* MHFU_FRAMELOG */
     GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
     if (!v || !f) return 0;
     GLuint p = glCreateProgram();
@@ -1756,6 +1758,7 @@ static GLuint program(const char *vs, const char *fs) {
         fprintf(stderr, "render_gl: link: %s\n", log);
         return 0;
     }
+    if (fl_t0) psp_framelog_event(PSP_FL_PROG, 0, psp_framelog_now_us() - fl_t0);
     return p;
 }
 
@@ -2165,6 +2168,8 @@ static volatile int g_stretch;      /* psp_render_gl_set_stretch */
 static void perf_on_present(void);
 static inline int perf_enabled(void);
 static uint64_t g_pf_scene_us;
+static uint64_t g_fl_t0;      /* MHFU_FRAMELOG: start of the picture being played (render thread) */
+static int      g_fl_between;
 
 static void present(const c_present *c) {
     int ww = 0, wh = 0;
@@ -2316,7 +2321,15 @@ static void present(const c_present *c) {
     }
 
     perf_on_present();
-    g_host.swap(g_host.user);
+    if (PSP_FL_ON()) {                  /* MHFU_FRAMELOG: no glFinish, so the pacing stays the real one */
+        const uint64_t t_sw = psp_framelog_now_us();
+        g_host.swap(g_host.user);
+        const uint64_t t_end = psp_framelog_now_us();
+        psp_framelog_render_swap(g_fl_between, g_fl_t0 ? t_sw - g_fl_t0 : 0, t_end - t_sw);
+        g_fl_t0 = 0;
+    } else {
+        g_host.swap(g_host.user);
+    }
     glBindVertexArray(g_vao[g_vbo_i]);
     glBindBuffer(GL_ARRAY_BUFFER, g_vbo[g_vbo_i]);
     g_cur_prog = -1;
@@ -2607,6 +2620,10 @@ no:
 }
 
 static void play(gframe *f, int what, const gbuf *vtx) {
+    if (PSP_FL_ON()) {                  /* MHFU_FRAMELOG: the picture starts at its first work */
+        if (!g_fl_t0 && (what & (PLAY_MAKE | PLAY_DRAW))) g_fl_t0 = psp_framelog_now_us();
+        if (what & PLAY_PRESENT) g_fl_between = (what & PLAY_BETWEEN) != 0;
+    }
     if (perf_enabled() && (what & (PLAY_DRAW | PLAY_PRESENT))) {
         g_perf_t0 = host_deadline_us();
         g_pf_draws = g_pf_verts = g_pf_tex = g_pf_fbo = g_pf_clears = g_pf_ez = g_pf_cull = 0;
@@ -2641,7 +2658,9 @@ static void play(gframe *f, int what, const gbuf *vtx) {
         switch (h->op) {
         case C_FB_NEW: {
             const c_fb_new *c = (const c_fb_new *)h;
+            const uint64_t fl_t0 = PSP_FL_ON() ? psp_framelog_now_us() : 0;   /* MHFU_FRAMELOG */
             fb_new(c->id, c->w, c->hgt);
+            if (fl_t0) psp_framelog_event(PSP_FL_FBO, 0, psp_framelog_now_us() - fl_t0);
             break;
         }
         case C_FB_FREE: fb_free(((const c_id *)h)->id); break;
@@ -2649,6 +2668,7 @@ static void play(gframe *f, int what, const gbuf *vtx) {
         case C_TEX_NEW: {
             g_pf_tex++;
             c_tex_new *c = (c_tex_new *)h;
+            const uint64_t fl_t0 = PSP_FL_ON() ? psp_framelog_now_us() : 0;   /* MHFU_FRAMELOG */
             g_rtex = (GLuint *)grow(g_rtex, &g_nrtex, c->id, sizeof *g_rtex);
             if (c->gl_fmt) {                 /* a replacement, compressed (ASTC, BC7): a texture of its own */
                 if (g_rtex[c->id]) glDeleteTextures(1, &g_rtex[c->id]);
@@ -2664,6 +2684,9 @@ static void play(gframe *f, int what, const gbuf *vtx) {
                 glBindTexture(GL_TEXTURE_2D, g_rtex[c->id]);
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, c->w, c->hgt, 0, GL_RGBA, GL_UNSIGNED_BYTE, c->pixels);
             }
+            if (fl_t0)
+                psp_framelog_event(PSP_FL_TEX, c->gl_fmt ? c->bytes : (uint64_t)c->w * (uint64_t)c->hgt * 4u,
+                                   psp_framelog_now_us() - fl_t0);
             free(c->pixels);
             c->pixels = NULL;                /* made once, even when the frame is played twice */
             g_applied_valid = 0;             /* the texture binding moved */

@@ -42,6 +42,7 @@ add_library(psprecomp STATIC
     src/ctors.c
     src/render.c
     src/render_gl.c
+    src/framelog.c
     src/vfpu.c
     src/traps.c
     src/hle/hle.c

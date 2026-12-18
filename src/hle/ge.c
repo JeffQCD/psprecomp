@@ -27,6 +27,7 @@
 #include "psprecomp/hle.h"
 #include "psprecomp/render.h"
 #include "psprecomp/dispatch.h"
+#include "psprecomp/framelog.h"
 #include "host_thread.h"
 
 #include <math.h>
@@ -2233,10 +2234,19 @@ static uint64_t g_perf_ge_us;
 static int g_perf_ge_on = -1;
 static inline void run_list_timed(ge_queue *q) {
     if (g_perf_ge_on < 0) { const char *e = getenv("MHFU_PERF"); g_perf_ge_on = e && *e >= '1' && *e <= '9'; }
-    if (!g_perf_ge_on) { run_list(q); return; }
+    if (!g_perf_ge_on) {
+        if (PSP_FL_ON()) {              /* MHFU_FRAMELOG: GE time per frame, without MHFU_PERF */
+            const uint64_t f0 = psp_framelog_now_us();
+            run_list(q);
+            psp_framelog_ge_us(psp_framelog_now_us() - f0);
+        } else run_list(q);
+        return;
+    }
     const uint64_t t0 = host_deadline_us();
     run_list(q);
-    __atomic_fetch_add(&g_perf_ge_us, host_deadline_us() - t0, __ATOMIC_RELAXED);
+    const uint64_t dt = host_deadline_us() - t0;
+    __atomic_fetch_add(&g_perf_ge_us, dt, __ATOMIC_RELAXED);
+    psp_framelog_ge_us(dt);
 }
 uint64_t psp_ge_perf_take_us(void) {
     return __atomic_exchange_n(&g_perf_ge_us, 0, __ATOMIC_RELAXED);

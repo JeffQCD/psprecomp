@@ -12,6 +12,7 @@
 
 #include "psprecomp/hle.h"
 #include "psprecomp/render.h"
+#include "psprecomp/framelog.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -131,6 +132,15 @@ static void hle_SetFrameBuf(void) {
     g_fb_width  = psp_arg(1);
     g_fb_format = psp_arg(2);
     if (!g_fb_width) g_fb_width = 512;
+    if (PSP_FL_ON()) {                   /* MHFU_FRAMELOG: where this frame's time went */
+        const uint64_t t0 = psp_framelog_now_us();
+        psp_ge_wait_idle();
+        const uint64_t t1 = psp_framelog_now_us();
+        psp_render_current()->present();
+        psp_framelog_guest_flip(t1 - t0, psp_framelog_now_us() - t1);
+        psp_ret(SCE_KERNEL_ERROR_OK);
+        return;
+    }
     psp_ge_wait_idle();                  /* GE thread: the lists of this frame are drawn */
     psp_render_current()->present();
     psp_ret(SCE_KERNEL_ERROR_OK);
