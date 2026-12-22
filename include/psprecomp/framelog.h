@@ -41,6 +41,7 @@ int psp_framelog_init(void);                /* reads MHFU_FRAMELOG once; returns
 #define PSP_FL_ON() (psp_framelog_on > 0 || (psp_framelog_on < 0 && psp_framelog_init()))
 
 uint64_t psp_framelog_now_us(void);         /* CLOCK_MONOTONIC */
+double psp_framelog_t_ms(void);             /* now, as the tables' t_ms */
 /* One event of kind PSP_FL_*: `bytes` moved, `us` spent (wall). Any thread. */
 void psp_framelog_event(int ev, uint64_t bytes, uint64_t us);
 /* GE list CPU time (ge_worker), summed into the next guest row. */

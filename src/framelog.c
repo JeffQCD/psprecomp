@@ -97,6 +97,8 @@ static uint64_t thread_cpu_us(void) {
     return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 }
 
+double psp_framelog_t_ms(void) { return (double)(psp_framelog_now_us() - g_t0) / 1000.0; }
+
 static uint64_t take(uint64_t *p) { return __atomic_exchange_n(p, 0, __ATOMIC_RELAXED); }
 
 static double ms(uint64_t us) { return (double)us / 1000.0; }

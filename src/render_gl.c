@@ -280,7 +280,7 @@ typedef struct { chead h; int32_t id; } c_id;
 typedef struct { chead h; int32_t id, w, hgt; uint32_t *pixels; uint32_t gl_fmt, bytes; } c_tex_new;
 typedef struct { chead h; gstate s; uint32_t first, count, bfirst, bcount; } c_draw;   /* b: the in-between frame's (bvtx) */
 /* fb >= 0: show that framebuffer (its first 480x272); else show `pixels`. */
-typedef struct { chead h; int32_t fb; uint32_t *pixels; } c_present;
+typedef struct { chead h; int32_t fb; uint32_t *pixels; int32_t black; } c_present;   /* black: show nothing of it */
 
 typedef struct { gbuf cmd, vtx, bvtx; } gframe;   /* bvtx: in-between vertices, while interpolating */
 
@@ -496,6 +496,15 @@ static uint64_t clut_key(const psp_draw_state *st) {
     return last_h ^ (params * 0x9E3779B97F4A7C15ull);
 }
 
+#if RGL_SBC
+static int env_flag(const char *a, const char *b, const char *on);
+#include "render_gl_scene.h"   /* Pi: a pack's uploads paced, a new scene black until it has them */
+#else
+#define g_sc_pend          (*(int[1]){ 0 })
+#define scene_flip(verts)  0
+#define scene_unseen_fb(f) (-1)
+#endif
+
 /* A texture pack's picture for this texture, uploaded if the host has it
  * ready: 1 if it was. t->repl says what the host answered. */
 static int tex_replace(gtex *t, const psp_draw_state *st) {
@@ -519,6 +528,7 @@ static int tex_replace(gtex *t, const psp_draw_state *st) {
     }
     t->repl = rep(st->tex_addr, st->tex_bw, st->tex_w, hh, st->tex_fmt, st->tex_swizzle, lh << 8 | lw, clut,
                   clut_bytes, st->clut_cmode, &rw, &rh, &rpx, &gl_fmt, &bytes);
+    if (t->repl == PSP_REPLACE_PENDING) g_sc_pend++;
     if (t->repl != PSP_REPLACE_READY) return 0;
     if (!rpx || rw <= 0 || rh <= 0 || (gl_fmt && !bytes)) {                          /* said ready, gave nothing */
         free(rpx);
@@ -1419,6 +1429,7 @@ static void gl_present(void) {
     if ((addr & 0x0F000000u) == 0x04000000u) addr = 0x04000000u | (addr & 0x001FFFFFu);
     hud_apply(&g_frames[g_rec]);                 /* the HUD in the corners: this frame's 2D, element by element */
     c_present *c = (c_present *)cmd_add(C_PRESENT, sizeof *c);
+    c->black = scene_flip(g_frames[g_rec].vtx.n / sizeof(gvert));
     gfb *f = fb_find(addr);
     if (f && f->drawn) {
         f->used = g_flip;
@@ -1817,11 +1828,89 @@ static void find_formats(void) {
     g_cformats = f;
 }
 
-static GLuint new_compressed(int w, int h, GLenum fmt, GLsizei bytes, const void *data) {
+#if RGL_SBC
+/* A pack's smaller levels (host/ktx2.cpp), so that a distant surface does not
+ * read a 512x512 picture: on V3D those cache misses cost more than the shading.
+ * Opt-out: MHFU_NO_TEX_MIPS=1. */
+#define GL_TEXTURE_MAX_LEVEL_      0x813D
+#define GL_MIPMAP_NEAREST_FROM(f) ((f) == GL_LINEAR ? 0x2701 : 0x2700)
+static uint8_t *g_rmips;      /* texture id -> levels beyond the first */
+static int      g_nrmips;
+static void mips_note(int id, int levels) {
+    if (levels < 1 && id >= g_nrmips) return;
+    g_rmips = (uint8_t *)grow(g_rmips, &g_nrmips, id, sizeof *g_rmips);
+    g_rmips[id] = (uint8_t)levels;
+}
+static GLint mips_min_filter(int id, GLint f) {
+    return id < g_nrmips && g_rmips[id] ? GL_MIPMAP_NEAREST_FROM(f) : f;
+}
+/* The levels after the first, for the texture bound: how many. */
+static int mips_upload(int w, int h, GLenum fmt, GLsizei bytes, const void *data) {
+    static int off = -1;
+    if (off < 0) off = env_flag("PSPRECOMP_NO_TEX_MIPS", "MHFU_NO_TEX_MIPS", "1");
+    GLsizei at = ((w + 3) / 4) * ((h + 3) / 4) * 16;
+    int l = 0;
+    while (!off && at < bytes && (w > 1 || h > 1)) {
+        w = w > 1 ? w >> 1 : 1;
+        h = h > 1 ? h >> 1 : 1;
+        const GLsizei n = ((w + 3) / 4) * ((h + 3) / 4) * 16;
+        if (at + n > bytes) break;
+        glCompressedTexImage2D(GL_TEXTURE_2D, ++l, fmt, w, h, 0, n, (const uint8_t *)data + at);
+        at += n;
+    }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL_, l);
+    return l;
+}
+/* The whole texture allocated at once, then filled: the driver has nothing to
+ * rearrange at its first draw. -1: not done (opt-out MHFU_NO_TEX_STORAGE=1, no
+ * such call, or a file with one level), else the levels after the first. */
+static int storage_upload(int w, int h, GLenum fmt, GLsizei bytes, const void *data) {
+    static void (GLCALL *storage)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+    static void (GLCALL *sub)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLsizei, const void *);
+    static int off = -1;
+    if (off < 0) {
+        storage = (void (GLCALL *)(GLenum, GLsizei, GLenum, GLsizei, GLsizei))g_host.get_proc(g_host.user, "glTexStorage2D");
+        sub = (void (GLCALL *)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLsizei, const void *))
+              g_host.get_proc(g_host.user, "glCompressedTexSubImage2D");
+        off = !storage || !sub || env_flag("PSPRECOMP_NO_TEX_STORAGE", "MHFU_NO_TEX_STORAGE", "1") ||
+              env_flag("PSPRECOMP_NO_TEX_MIPS", "MHFU_NO_TEX_MIPS", "1");
+    }
+    if (off) return -1;
+    GLsizei at[15], len[15], end = 0;
+    int n = 0;
+    for (int lw = w, lh = h; n < 15; lw = lw > 1 ? lw >> 1 : 1, lh = lh > 1 ? lh >> 1 : 1) {
+        len[n] = ((lw + 3) / 4) * ((lh + 3) / 4) * 16;
+        if (end + len[n] > bytes) break;
+        at[n] = end;
+        end += len[n++];
+        if (lw == 1 && lh == 1) break;
+    }
+    if (n < 2) return -1;
+    storage(GL_TEXTURE_2D, n, fmt, w, h);
+    for (int l = 0; l < n; l++)
+        sub(GL_TEXTURE_2D, l, 0, 0, w >> l ? w >> l : 1, h >> l ? h >> l : 1, fmt, len[l], (const uint8_t *)data + at[l]);
+    return n - 1;
+}
+#else
+#define mips_note(id, levels)     ((void)0)
+#define mips_min_filter(id, f)    (f)
+#endif
+
+static GLuint new_compressed(int id, int w, int h, GLenum fmt, GLsizei bytes, const void *data) {
     GLuint t;
     glGenTextures(1, &t);
     glBindTexture(GL_TEXTURE_2D, t);
+#if RGL_SBC
+    int more = storage_upload(w, h, fmt, bytes, data);
+    if (more < 0) {
+        glCompressedTexImage2D(GL_TEXTURE_2D, 0, fmt, w, h, 0, ((w + 3) / 4) * ((h + 3) / 4) * 16, data);
+        more = mips_upload(w, h, fmt, bytes, data);
+    }
+    mips_note(id, more);
+#else
+    (void)id;
     glCompressedTexImage2D(GL_TEXTURE_2D, 0, fmt, w, h, 0, bytes, data);
+#endif
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -1943,7 +2032,7 @@ static void bind_texture(const gstate *s) {
     if (!t) return;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, s->wrap_s);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, s->wrap_t);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, s->min_f);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, s->tex_kind == 1 ? mips_min_filter(s->tex_id, s->min_f) : s->min_f);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, s->mag_f);
 }
 
@@ -2183,6 +2272,14 @@ static uint64_t g_pf_scene_us;
 static uint64_t g_fl_t0;      /* MHFU_FRAMELOG: start of the picture being played (render thread) */
 static int      g_fl_between;
 
+static void show_black(void) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(1, 1, 1, 1);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+}
+
 static void present(const c_present *c) {
     int ww = 0, wh = 0;
     if (g_direct) { ww = g_dir_ww; wh = g_dir_wh; }
@@ -2209,6 +2306,7 @@ static void present(const c_present *c) {
     }
 
     if (g_direct) {
+        if (c->black) show_black();
         capture(0, 0, 0, NULL);
         free(c->pixels);
         g_hud_k = g_stretch && (float)ww * SH > (float)wh * SW ? ((float)SW * (float)wh) / ((float)SH * (float)ww) : 1.0f;
@@ -2304,6 +2402,8 @@ static void present(const c_present *c) {
             glClear(GL_COLOR_BUFFER_BIT);
         }
     }
+
+    if (c->black && !g_direct) show_black();
 
     host_mutex_lock(&g_m);
     if (g_ovl_dirty) {
@@ -2660,6 +2760,8 @@ static void play(gframe *f, int what, const gbuf *vtx) {
     }
     g_cur_prog = -1;
     g_applied_valid = 0;
+    int bound = -1;
+    const int unseen = scene_unseen_fb(f);   /* shown black: what is drawn into it is left out */
 
     for (size_t at = 0; at < f->cmd.n; ) {
         chead *h = (chead *)(f->cmd.p + at);
@@ -2677,15 +2779,16 @@ static void play(gframe *f, int what, const gbuf *vtx) {
             break;
         }
         case C_FB_FREE: fb_free(((const c_id *)h)->id); break;
-        case C_FB_BIND: g_pf_fbo++; fb_bind(((const c_id *)h)->id); break;
+        case C_FB_BIND: g_pf_fbo++; bound = ((const c_id *)h)->id; fb_bind(bound); break;
         case C_TEX_NEW: {
             g_pf_tex++;
             c_tex_new *c = (c_tex_new *)h;
             const uint64_t fl_t0 = PSP_FL_ON() ? psp_framelog_now_us() : 0;   /* MHFU_FRAMELOG */
             g_rtex = (GLuint *)grow(g_rtex, &g_nrtex, c->id, sizeof *g_rtex);
+            mips_note(c->id, 0);
             if (c->gl_fmt) {                 /* a replacement, compressed (ASTC, BC7): a texture of its own */
                 if (g_rtex[c->id]) glDeleteTextures(1, &g_rtex[c->id]);
-                g_rtex[c->id] = new_compressed(c->w, c->hgt, (GLenum)c->gl_fmt, (GLsizei)c->bytes, c->pixels);
+                g_rtex[c->id] = new_compressed(c->id, c->w, c->hgt, (GLenum)c->gl_fmt, (GLsizei)c->bytes, c->pixels);
             } else if (!g_rtex[c->id]) g_rtex[c->id] = new_texture(c->w, c->hgt, c->pixels, GL_NEAREST);
             else if (!tex_inplace()) {
                 /* a texture rewritten between draws of one frame (MHFU's font glyphs) gets a
@@ -2714,6 +2817,7 @@ static void play(gframe *f, int what, const gbuf *vtx) {
             break;
         }
         case C_DRAW: {
+            if (bound >= 0 && bound == unseen) break;
             const c_draw *c = (const c_draw *)h;
             if (!g_cur_fb_h) break;
             if (try_hw_clear(c, vtx, (what & PLAY_BETWEEN) != 0)) break;

@@ -232,6 +232,15 @@ enum { PSP_GL_ASTC4x4 = 1, PSP_GL_BC7 = 2 };
 #define PSP_GL_FMT_BC7     0x8E8Cu
 int psp_render_gl_compressed_formats(void);
 
+/* Asked by a replacer with a picture of `bytes` ready: 0 if this frame has
+ * uploaded enough (answer PSP_REPLACE_PENDING, it is asked again next frame).
+ * Linux ARM64 boards only (render_gl_scene.h). */
+#if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+int psp_render_gl_upload_ok(uint32_t bytes);
+#else
+#define psp_render_gl_upload_ok(bytes) 1
+#endif
+
 /* Pixels written by the active backend -- the proof of life during bring-up. */
 uint64_t psp_render_pixels(void);
 /* Fragments depth-tested, rejected by the test, and depth pixels cleared.
