@@ -280,7 +280,7 @@ typedef struct { chead h; int32_t id; } c_id;
 typedef struct { chead h; int32_t id, w, hgt; uint32_t *pixels; uint32_t gl_fmt, bytes; } c_tex_new;
 typedef struct { chead h; gstate s; uint32_t first, count, bfirst, bcount; } c_draw;   /* b: the in-between frame's (bvtx) */
 /* fb >= 0: show that framebuffer (its first 480x272); else show `pixels`. */
-typedef struct { chead h; int32_t fb; uint32_t *pixels; int32_t black; } c_present;   /* black: show nothing of it */
+typedef struct { chead h; int32_t fb; uint32_t *pixels; int32_t black; } c_present;   /* black: scene_flip()'s answer, 0 shows it */
 
 typedef struct { gbuf cmd, vtx, bvtx; } gframe;   /* bvtx: in-between vertices, while interpolating */
 
@@ -498,11 +498,14 @@ static uint64_t clut_key(const psp_draw_state *st) {
 
 #if RGL_SBC
 static int env_flag(const char *a, const char *b, const char *on);
+static GLuint new_texture(int w, int h, const void *px, GLenum filter);
+static void show_black(void);
 #include "render_gl_scene.h"   /* Pi: a pack's uploads paced, a new scene black until it has them */
 #else
 #define g_sc_pend          (*(int[1]){ 0 })
 #define scene_flip(verts)  0
 #define scene_unseen_fb(f) (-1)
+#define scene_show(what, ww, wh) show_black()
 #endif
 
 /* A texture pack's picture for this texture, uploaded if the host has it
@@ -2306,7 +2309,7 @@ static void present(const c_present *c) {
     }
 
     if (g_direct) {
-        if (c->black) show_black();
+        if (c->black) scene_show(c->black, ww, wh);
         capture(0, 0, 0, NULL);
         free(c->pixels);
         g_hud_k = g_stretch && (float)ww * SH > (float)wh * SW ? ((float)SW * (float)wh) / ((float)SH * (float)ww) : 1.0f;
@@ -2403,7 +2406,7 @@ static void present(const c_present *c) {
         }
     }
 
-    if (c->black && !g_direct) show_black();
+    if (c->black && !g_direct) scene_show(c->black, ww, wh);
 
     host_mutex_lock(&g_m);
     if (g_ovl_dirty) {
