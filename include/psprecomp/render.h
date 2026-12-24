@@ -237,10 +237,6 @@ int psp_render_gl_compressed_formats(void);
  * Linux ARM64 boards only (render_gl_scene.h). */
 #if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
 int psp_render_gl_upload_ok(uint32_t bytes);
-/* The host, on the game's thread: an area loads. keep 1: the game's "now loading"
- * picture stays until the scene is ready (the last one shown, if the game shows only
- * black there); 0: the scene is waited for in black. */
-void psp_render_gl_loading(int keep);
 /* A pack's pictures kept on the GPU by a number of the host's (its file's). The
  * replacer names the one it is asked for: 1 if it is there (answer
  * PSP_REPLACE_READY and set nothing). The preloader is called once a game frame,
@@ -254,7 +250,6 @@ int psp_render_gl_tex_put(int key, int w, int h, uint32_t *data, uint32_t gl_fmt
 #else
 #define psp_render_gl_tex_held(key)    0
 #define psp_render_gl_upload_ok(bytes) 1
-#define psp_render_gl_loading(keep)    ((void)0)
 #endif
 
 /* Pixels written by the active backend -- the proof of life during bring-up. */
