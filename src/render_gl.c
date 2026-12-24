@@ -501,11 +501,19 @@ static int env_flag(const char *a, const char *b, const char *on);
 static GLuint new_texture(int w, int h, const void *px, GLenum filter);
 static void show_black(void);
 #include "render_gl_scene.h"   /* Pi: a pack's uploads paced, a new scene black until it has them */
+#include "render_gl_pool.h"    /* Pi: a pack's pictures shared, and uploaded while an area loads */
 #else
 #define g_sc_pend          (*(int[1]){ 0 })
 #define scene_flip(verts)  0
 #define scene_unseen_fb(f) (-1)
 #define scene_show(what, ww, wh) show_black()
+#define pool_let(id)       0
+#define pool_own(t)        ((void)0)
+#define pool_adopt(t)      0
+#define pool_share(t, n)   ((void)0)
+#define pool_alpha()       0
+#define pool_trim()        ((void)0)
+#define pool_tick(verts)   ((void)0)
 #endif
 
 /* A texture pack's picture for this texture, uploaded if the host has it
@@ -533,11 +541,13 @@ static int tex_replace(gtex *t, const psp_draw_state *st) {
                   clut_bytes, st->clut_cmode, &rw, &rh, &rpx, &gl_fmt, &bytes);
     if (t->repl == PSP_REPLACE_PENDING) g_sc_pend++;
     if (t->repl != PSP_REPLACE_READY) return 0;
+    if (!rpx && pool_adopt(t)) return 1;
     if (!rpx || rw <= 0 || rh <= 0 || (gl_fmt && !bytes)) {                          /* said ready, gave nothing */
         free(rpx);
         t->repl = PSP_REPLACE_NONE;
         return 0;
     }
+    pool_own(t);
     c_tex_new *c = (c_tex_new *)cmd_add(C_TEX_NEW, sizeof *c);
     c->id = t->id;
     c->w = rw;
@@ -548,14 +558,16 @@ static int tex_replace(gtex *t, const psp_draw_state *st) {
     g_uploads++;
     g_upload_bytes += gl_fmt ? bytes : (uint64_t)rw * (uint64_t)rh * 4;
     tex_set_bytes(t, gl_fmt ? bytes : (uint64_t)rw * (uint64_t)rh * 4);
+    if (gl_fmt) pool_share(t, bytes);
     return 1;
 }
 
 static void tex_upload(gtex *t, const psp_draw_state *st) {
-    if (tex_replace(t, st)) {
+    const int replaced = tex_replace(t, st);
+    if (replaced) {
         t->min_alpha = 0; t->max_alpha = 255;
         memset(t->tile_min_a, 0, sizeof t->tile_min_a);
-        return;
+        if (!pool_alpha()) return;
     }
     uint32_t *px = (uint32_t *)malloc((size_t)st->tex_w * (size_t)st->tex_h * 4);
     if (!px) return;
@@ -591,6 +603,8 @@ static void tex_upload(gtex *t, const psp_draw_state *st) {
     }
     t->min_alpha = min_a;
     t->max_alpha = max_a;
+    if (replaced) { free(px); return; }
+    pool_own(t);
     c_tex_new *c = (c_tex_new *)cmd_add(C_TEX_NEW, sizeof *c);
     c->id = t->id;
     c->w = st->tex_w;
@@ -629,8 +643,10 @@ static int tex_recheck(void) {
 }
 
 static void tex_drop(int i) {
-    c_id *c = (c_id *)cmd_add(C_TEX_FREE, sizeof *c);
-    c->id = g_tex[i].id;
+    if (!pool_let(g_tex[i].id)) {
+        c_id *c = (c_id *)cmd_add(C_TEX_FREE, sizeof *c);
+        c->id = g_tex[i].id;
+    }
     g_tex_bytes -= g_tex[i].bytes;
     g_tex[i] = g_tex[--g_ntex];
     if (g_last_tex == g_ntex) g_last_tex = i;
@@ -683,6 +699,7 @@ static int tex_lookup(const psp_draw_state *st, int max_v) {
         tex_upload(t, st);
         /* Over the budget: the least recently used go, never one used this frame. */
         t->used = g_flip;
+        if (g_tex_bytes > tex_budget()) pool_trim();
         while (g_tex_bytes > tex_budget() && g_ntex > 1) {
             const int was_last = idx == g_ntex - 1;
             const int old = tex_drop_lru();
@@ -721,6 +738,7 @@ static void tex_evict(void) {
             i++;
         }
     }
+    pool_trim();
     /* Framebuffers nothing drew into, read from or showed for 300 frames
      * (PPSSPP drops them after a few): each is a colour texture and a depth
      * buffer at the internal resolution, 8 MB at 2x and 32 MB at 4x, and up
@@ -1431,6 +1449,7 @@ static void gl_present(void) {
      * it is, and is never an FBO, so it is shown from memory. */
     if ((addr & 0x0F000000u) == 0x04000000u) addr = 0x04000000u | (addr & 0x001FFFFFu);
     hud_apply(&g_frames[g_rec]);                 /* the HUD in the corners: this frame's 2D, element by element */
+    pool_tick(g_frames[g_rec].vtx.n / sizeof(gvert));
     c_present *c = (c_present *)cmd_add(C_PRESENT, sizeof *c);
     c->black = scene_flip(g_frames[g_rec].vtx.n / sizeof(gvert));
     gfb *f = fb_find(addr);

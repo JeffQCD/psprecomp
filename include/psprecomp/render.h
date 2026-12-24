@@ -241,7 +241,18 @@ int psp_render_gl_upload_ok(uint32_t bytes);
  * picture stays until the scene is ready (the last one shown, if the game shows only
  * black there); 0: the scene is waited for in black. */
 void psp_render_gl_loading(int keep);
+/* A pack's pictures kept on the GPU by a number of the host's (its file's). The
+ * replacer names the one it is asked for: 1 if it is there (answer
+ * PSP_REPLACE_READY and set nothing). The preloader is called once a game frame,
+ * scene 1 if that frame draws one, and may put pictures there with _put, which
+ * takes `data` as the replacer's is taken (0: no room). _shown: 1 if drawn lately. */
+typedef void (*psp_tex_preloader)(int scene);
+void psp_render_gl_set_preloader(psp_tex_preloader fn);
+int psp_render_gl_tex_held(int key);
+int psp_render_gl_tex_shown(int key);
+int psp_render_gl_tex_put(int key, int w, int h, uint32_t *data, uint32_t gl_fmt, uint32_t bytes);
 #else
+#define psp_render_gl_tex_held(key)    0
 #define psp_render_gl_upload_ok(bytes) 1
 #define psp_render_gl_loading(keep)    ((void)0)
 #endif
