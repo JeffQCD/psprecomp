@@ -231,8 +231,14 @@ void psp_threadman_delay(uint64_t us);
 /* Linux ARM64 only: the guest thread of this name gives the CPU away from inside
  * its loops too, when another thread wants it. For a low-priority worker that
  * computes for long without a wait: hardware preempts it, this scheduler does
- * not. NULL: none. */
-void psp_threadman_set_background(const char *name);
+ * not. Call once per name, before the game starts.
+ * PSP_BG_ANYONE: once per ms, to whoever waits. PSP_BG_WOKEN: when a vblank is
+ * due or a thread was woken by an event, not for the threads that merely look at
+ * the clock once per ms: yielding to those makes a load last longer. */
+#define PSP_BG_ANYONE    1
+#define PSP_BG_WOKEN     2
+void psp_threadman_add_background(const char *name, int when);
+int  psp_intr_vblank_pending(void);             /* a vblank has passed and nobody delivered it */
 void psp_threadman_background_poll(void);       /* at a loop's back edge (ge.c's hook) */
 void psp_ge_loop_arm(int on);                   /* have the loops call the hook */
 #endif

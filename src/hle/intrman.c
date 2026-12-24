@@ -95,6 +95,13 @@ static int vblanks_due(void) {
     return (int)n;
 }
 
+#if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+int psp_intr_vblank_pending(void) {
+    return g_vblank_start_ns &&
+           (uint64_t)((intr_now_ns() - g_vblank_start_ns) / VBLANK_PERIOD_NS) > g_vblanks_done;
+}
+#endif
+
 typedef struct {
     int      intr;
     int      subintr;

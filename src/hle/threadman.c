@@ -128,6 +128,10 @@ typedef struct {
      * cannot outlive the thing it describes. */
     int      cpu_pending;
 
+#if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+    int      background;   /* PSP_BG_*: gives the CPU away from inside its loops (hle.h) */
+#endif
+
     /* Where this thread's registers live while it does not hold the CPU. */
     psp_cpu_state ctx;
 
@@ -299,6 +303,23 @@ static uint64_t g_trace_n;
     } \
 } while (0)
 
+#if PSPRECOMP_REAL_THREADS && defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
+/* A background thread's loops call in only while it has the CPU. */
+static uint64_t g_bg_since;
+static int      g_baton_woken;      /* of g_baton_returning, those an event woke */
+#define BATON_WOKEN(n) (g_baton_woken += (n))
+static void background_off(const psp_thread *t) { if (t && t->background) psp_ge_loop_arm(0); }
+static void background_on(const psp_thread *t) {
+    if (!t || !t->background) return;
+    psp_ge_loop_arm(1);
+    g_bg_since = host_deadline_us();
+}
+#else
+#define background_off(t) ((void)0)
+#define background_on(t)  ((void)0)
+#define BATON_WOKEN(n)    ((void)0)
+#endif
+
 #if PSPRECOMP_REAL_THREADS
 static void baton_acquire(void) {
     if (g_tls_depth > 0) { g_tls_depth++; return; }   /* already ours */
@@ -380,6 +401,7 @@ static int park_us(uint64_t timeout_us) {
     int depth = g_tls_depth;
 
     if (t) {
+        background_off(t);
         t->ctx = psp_cpu;               /* this IS the context switch */
         g_current = NULL;
         host_mutex_lock(&t->wlock);
@@ -426,9 +448,11 @@ static int park_us(uint64_t timeout_us) {
         int handed = (g_baton_takes != takes0);   /* someone ran while we were parked */
         int expired = 0;
         g_baton_returning++;
+        BATON_WOKEN(woken);
         if (cpu_wanted_locked()) { expired = handover_wait_locked(); handed = 1; }
         while (g_baton_owned) host_cond_wait(&g_baton_cv, &g_baton_m);
         g_baton_returning--;
+        BATON_WOKEN(-woken);
         g_baton_owned = 1;
         g_switches++;
         host_mutex_unlock(&g_baton_m);
@@ -441,7 +465,7 @@ static int park_us(uint64_t timeout_us) {
 
     if (timeout_us) g_vtime_us += timeout_us;
     g_parks++;
-    if (t) { t->parks++; psp_cpu = t->ctx; g_current = t; }
+    if (t) { t->parks++; psp_cpu = t->ctx; g_current = t; background_on(t); }
     TRACE_SCHED("park done: %s woken=%d\n", t ? t->name : "(none)", woken);
     return woken;
 }
@@ -612,45 +636,53 @@ void psp_threadman_yield(void) { park_for(W_DELAY, TICK_US); }
  * once per slice and never inside a critical section. */
 #define BG_SLICE_US   1000
 #define BG_POLL_EVERY 64            /* back edges between looks at the clock */
-static char     g_bg_name[32];
-static uint64_t g_bg_since, g_bg_yields;
+#define BG_MAX        4
+static char     g_bg_name[BG_MAX][32];
+static int      g_bg_when[BG_MAX];
+static int      g_bg_names;
+static uint64_t g_bg_yields;
 static uint32_t g_bg_polls;
 
-void psp_threadman_set_background(const char *name) {
-    snprintf(g_bg_name, sizeof g_bg_name, "%s", name ? name : "");
+void psp_threadman_add_background(const char *name, int when) {
+    if (g_bg_names >= BG_MAX) return;
+    snprintf(g_bg_name[g_bg_names], sizeof g_bg_name[0], "%s", name);
+    g_bg_when[g_bg_names++] = when;
 }
 
-static int is_background(const psp_thread *t) {
-    return t && g_bg_name[0] && !strcmp(t->name, g_bg_name);
+static void background_begin(psp_thread *t) {
+    t->background = 0;
+    for (int i = 0; i < g_bg_names; i++)
+        if (!strcmp(t->name, g_bg_name[i])) t->background = g_bg_when[i];
+    background_on(t);
 }
 
-static void background_begin(const psp_thread *t) {
-    if (!is_background(t)) return;
-    g_bg_since = host_deadline_us();
-    g_bg_yields = 0;
-    psp_ge_loop_arm(1);
-}
-
-static void background_end(const psp_thread *t) {
-    if (!is_background(t)) return;
-    psp_ge_loop_arm(0);
-    fprintf(stderr, "thread %u gave the CPU away %llu times\n", t->uid, (unsigned long long)g_bg_yields);
+static void background_end(psp_thread *t) {
+    if (!t->background) return;
+    background_off(t);
+    t->background = 0;
+    fprintf(stderr, "thread %u (%s) ended; background threads gave the CPU away %llu times so far\n",
+            t->uid, t->name, (unsigned long long)g_bg_yields);
 }
 
 void psp_threadman_background_poll(void) {
-    if (!is_background(g_tls_me)) return;
+    if (!g_tls_me || !g_tls_me->background) return;
     if (!psp_loop_pending) psp_ge_loop_arm(1);      /* a delivered callback took it down */
     if (++g_bg_polls % BG_POLL_EVERY || psp_threadman_intr_disabled()) return;
-    if (host_deadline_us() - g_bg_since < BG_SLICE_US) return;
-    host_mutex_lock(&g_baton_m);
-    int wanted = g_baton_waiters > 0 || g_baton_returning > 0;
-    host_mutex_unlock(&g_baton_m);
+    int wanted;
+    if (g_tls_me->background == PSP_BG_WOKEN) {
+        host_mutex_lock(&g_baton_m);
+        wanted = g_baton_woken > 0;
+        host_mutex_unlock(&g_baton_m);
+        if (!wanted) wanted = psp_intr_vblank_pending();
+    } else {
+        if (host_deadline_us() - g_bg_since < BG_SLICE_US) return;
+        host_mutex_lock(&g_baton_m);
+        wanted = g_baton_waiters > 0 || g_baton_returning > 0;
+        host_mutex_unlock(&g_baton_m);
+    }
     if (!wanted) return;
     g_bg_yields++;
-    psp_ge_loop_arm(0);                             /* the others' loops need not call in */
-    psp_threadman_yield();
-    psp_ge_loop_arm(1);
-    g_bg_since = host_deadline_us();
+    psp_threadman_yield();                          /* the park turns the hook off and on */
 }
 #else
 #define background_begin(t) ((void)0)
